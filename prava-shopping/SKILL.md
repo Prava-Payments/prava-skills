@@ -66,9 +66,8 @@ This skill *uses the same CLI* as **prava-pay** and *hands the payment step to t
 
 ## Prerequisites
 
-The agent must be **linked** to the user's Prava account, and the `prava` CLI must be installed.
-If `prava status` is not `active`, do the linking flow first — see the **prava-pay** skill
-(Prerequisites + "Verify CLI is installed AND agent is linked"). Don't duplicate it here.
+The agent must have confirmed authorization to the user's Prava account, and the `prava` CLI must be installed.
+Run `prava status` and follow the **prava-pay** status decision tree (Prerequisites + "Verify CLI is installed AND agent is linked"). Proceed only for `Status:  active` with exit code 0. Onboard only when it says `No agent configured`; for a pending link, follow the existing approval workflow. A fresh setup is also permitted after confirmed link expiry, following the prava-pay decision tree and obtaining user confirmation. For inactive, revoked, unknown, or unverified status, follow the prava-pay guidance and stop before payment. Never rotate credentials automatically. Older CLI output `active (offline)` does not confirm authorization, even with exit code 0.
 
 **No env prefix needed.** The CLI infers the skill from the command (`shop *` → prava-shopping) and
 reads your installed skill version itself, so just run `prava shop …` directly. (Only on a
