@@ -64,13 +64,27 @@ Linked:  2026-05-02
 
 Exit code: 0
 
-### Active but server unreachable
+### Linked locally, server verification unavailable
 
 ```
 Agent:   Claude Code (aa_7kMnP2)
-Status:  active (offline)
+Status:  unverified
 Linked:  2026-05-02
 ```
 
-Falls back to local data when the server can't be reached.
-Exit code: 0
+Prints local agent details and a retry instruction when the server can't be reached.
+Exit code: 1. Authorization is not confirmed. This intentionally changes the
+older CLI behavior, which printed `active (offline)` and exited 0. Older CLI
+output does not confirm authorization even if its exit code is 0.
+
+### Linked agent is inactive
+
+For a confirmed `revoked`, `denied`, `expired`, or `pending` server status, the CLI
+prints that status and exits 2. Check the agent's access in the Prava dashboard
+before retrying. Do not rotate local keys just to troubleshoot.
+
+### Verification or authorization failed
+
+HTTP 401 and 403 print an authorization failure. Other HTTP errors print a
+verification failure. An unsupported status in a successful response prints
+`Status:  unknown`. All exit 1 without claiming the agent is active or revoked.
