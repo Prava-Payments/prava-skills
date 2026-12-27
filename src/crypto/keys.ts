@@ -33,6 +33,20 @@ export function generateKeyPair(): KeyPair {
 }
 
 /**
+ * Check that a locally stored value is an Ed25519 private key signRequest() can use.
+ * Never throws, so key material and raw crypto errors cannot leak through an exception.
+ */
+export function isUsablePrivateKey(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  try {
+    const key = createPrivateKey({ key: Buffer.from(value, 'base64'), format: 'der', type: 'pkcs8' });
+    return key.asymmetricKeyType === 'ed25519';
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Sign a request with the agent's Ed25519 private key.
  * Signs: timestamp (Unix seconds as string) + raw request body.
  * Returns base64-encoded signature.

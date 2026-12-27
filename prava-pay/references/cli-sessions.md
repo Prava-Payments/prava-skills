@@ -108,7 +108,8 @@ The payment URL contains a JWT session token. It will be a long URL — this is 
 ## Timeouts
 
 - The CLI polls for up to **10 minutes** waiting for the user to complete card entry.
-- If the user doesn't complete in time, the CLI exits with code 1 and prints "Session expired."
+- Transient network errors and incomplete server responses are retried within that window.
+- If polling reaches its 10-minute deadline without a confirmed result, the CLI exits with code 1 and prints "Session polling timed out." The session may still be open: re-run `prava sessions poll --session-id <session_id>` with the same id. Do NOT create another session automatically.
 - The returned credentials (token + cryptogram) have a **30-minute TTL** after issuance.
 
 ## After tokenization
@@ -134,13 +135,33 @@ before `sessions create` — but it's good practice.
 | Invalid product JSON | "Invalid product JSON: ..." with expected format | 1 |
 | No products provided | "At least one --product is required." | 1 |
 | Session creation fails | "Failed to create session: ..." | 1 |
-| Tokenization fails | "Tokenization failed." | 1 |
-| Timeout (10 min) | "Session expired. Run `prava sessions create` again." | 1 |
+| Server confirms the payment failed (HTTP 200, status `failed`) | "Tokenization failed." | 1 |
+| Session ID not found (HTTP 404) | "Session not found. Check the session ID." | 1 |
+| Authorization rejected (HTTP 401/403) | "Not authorized to poll this session. Check agent authorization." | 1 |
+| Timeout (10 min) | "Session polling timed out. Re-run `prava sessions poll --session-id <session_id>`..." | 1 |
+| Other non-retryable HTTP status | "Session polling failed..." | 1 |
+| Response belongs to a different session | "Invalid session result response..." | 1 |
+| Local signing key missing or unusable | "Invalid local agent configuration..." | 2 |
+| Credentials cannot be decrypted or read | "Could not read the payment credentials..." | 1 |
 | CLI version too old | "Critical update required..." | 1 |
+
+### What to do after a failed poll
+
+| Outcome | Next step |
+|---------|-----------|
+| Local timeout, including one caused by transient network failures or incomplete results | Re-poll the SAME session ID |
+| "Tokenization failed." | Terminal. Do not re-poll and do not create another session automatically; tell the user |
+| HTTP 404 | Check the session ID |
+| HTTP 401/403 | Resolve the agent's authorization before polling again |
+| Local signing key missing or unusable | Tell the user. Do not run `prava setup` without their confirmation — it rotates the agent's keys |
+
+Creating a replacement session ALWAYS requires the user's explicit confirmation.
 
 ## Anti-Patterns
 
 - Creating sessions before completing purchase discovery.
+- Creating a new session because polling timed out — re-poll the existing session instead.
+- Re-polling or replacing a session after "Tokenization failed." without asking the user.
 - Guessing or hallucinating amount, currency, or purchase context.
 - Creating sessions before agent is linked.
 - Handling raw card numbers (Prava handles all card input).

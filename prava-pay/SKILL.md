@@ -113,6 +113,15 @@ prava sessions poll --session-id <session_id>
 
 Polls up to 10 minutes while the user approves in the browser; returns **Token** (16-digit Visa network token → card-number field), **Cryptogram** (single-use dynamic CVV → CVV field), **Expiry**. Details: [cli-sessions](references/cli-sessions.md).
 
+If the poll does not return credentials, act on the message:
+
+- **"Session polling timed out"** — no result was confirmed (nothing approved yet, transient network trouble, or incomplete responses), and the session may still be payable: run the poll again with the SAME session id.
+- **"Tokenization failed."** — the server confirmed the payment failed. This is terminal: do NOT re-poll and do NOT create another session automatically. Tell the user and ask how to proceed.
+- **"Session not found"** (404) — check the session ID.
+- **"Not authorized"** (401/403) — resolve the agent's authorization before polling again.
+
+In every case, create a replacement session only after the user explicitly confirms. Never re-run `prava setup` to clear a poll error without the user's confirmation — it rotates the agent's keys.
+
 ### 5. Complete checkout
 
 IMMEDIATELY use the credentials at the merchant's site via browser automation. Credentials are single-use and expire in ~30 minutes — from mint → poll → checkout, move promptly with no pauses (the confirmation already happened at step 3, before the credential existed). Don't re-confirm here.
