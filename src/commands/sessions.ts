@@ -19,6 +19,7 @@ const POLL_INITIAL_INTERVAL_MS = 3_000;
 const POLL_MAX_INTERVAL_MS = 20_000;
 const POLL_MAX_WAIT_MS = 10 * 60 * 1000; // 10 minutes
 const FINAL_CHECK_WINDOW_MS = 4_000;
+const PROCESSING_RECHECK_MS = 30_000; // Fixed extra time for a post-deadline lookup that is still 'processing'
 
 function expiryTime(value: unknown): number | undefined {
   if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(value)) return undefined;
@@ -90,10 +91,13 @@ function mayIndicateApproval(result: SessionResultResponse | null | undefined): 
   return result?.status === 'completed' || result?.status === 'awaiting_result';
 }
 
-/** True only when the server clearly answered that there is no result yet. */
+/**
+ * True only when the server clearly answered that nothing has started. 'processing' is not pending:
+ * the merchant route documents it as an existing transaction, and the agent route is unverified.
+ */
 function isConfirmedPending(status: number, result: SessionResultResponse | null | undefined): boolean {
-  if (status === 202) return !mayIndicateApproval(result);
-  return status === 200 && (result?.status === 'pending' || result?.status === 'processing');
+  if (status === 202 && result?.status == null) return true;
+  return (status === 200 || status === 202) && result?.status === 'pending';
 }
 
 const unconfirmedResultMessage = 'The payment result could not be confirmed; an approved payment may already exist. Stop polling and tell the user. Ask before checking this session again or creating a replacement session.';
@@ -122,7 +126,8 @@ function retryAfterGuidance(until: number, status: number, serverExpiry: number 
   const waitUntilText = Number.isFinite(date.getTime()) ? date.toISOString() : 'the server-requested delay has elapsed';
   const reason = status === 429 ? 'Rate limited' : 'Service temporarily unavailable';
   const later = serverExpiry !== undefined && until < serverExpiry
-    ? ` The session may still be payable until ${new Date(serverExpiry).toISOString()}; ask the user before checking this same session once more after the wait.` : '';
+    ? ` The session may still be payable until ${new Date(serverExpiry).toISOString()}; ask the user before checking this same session once more after the wait.`
+    : ' The payment result could not be confirmed; an approved payment may already exist.';
   return `\n\n${reason} (HTTP ${status}, Retry-After). Do not retry before ${waitUntilText}. Stop this poll and tell the user.${later} Do not automatically poll again or create a replacement session.`;
 }
 
@@ -386,6 +391,8 @@ export async function sessionsPollCommand(opts: {
       if (retryAfter !== undefined) {
         retryAfterUntil = Date.now() + retryAfter;
         if (retryAfterUntil > latestStart) {
+          // Too late for another check. A short wait is served below, before the usual timeout message.
+          if (retryAfter <= POLL_INITIAL_INTERVAL_MS) break;
           console.error(retryAfterGuidance(retryAfterUntil, response.status, serverExpiry));
           process.exit(1);
         }
@@ -404,24 +411,41 @@ export async function sessionsPollCommand(opts: {
 
   if (!requested) {
     // The saved deadline has passed or is too close for the loop. Check once, without restarting
-    // polling, so an already approved payment is not stranded. Whether Core still returns
-    // credentials after expiry is unverified.
-    const response = await requestResult(config.requestTimeoutMs);
-    const retryAfter = response && isTransientHttpStatus(response.status)
-      ? retryAfterMs(response.headers?.['retry-after'], Date.now()) : undefined;
-    if (response && retryAfter !== undefined) {
-      console.error(retryAfterGuidance(Date.now() + retryAfter, response.status, serverExpiry));
-      process.exit(1);
+    // polling, so an already approved payment is not stranded. Only 'processing' is checked again,
+    // for a short fixed time. Whether Core still returns credentials after expiry is unverified.
+    let recheckUntil: number | undefined;
+    for (;;) {
+      const response = await requestResult(recheckUntil === undefined
+        ? config.requestTimeoutMs : Math.min(config.requestTimeoutMs, Math.max(1, recheckUntil - Date.now())));
+      if (response && isTransientHttpStatus(response.status)) {
+        const retryAfter = retryAfterMs(response.headers?.['retry-after'], Date.now());
+        if (retryAfter !== undefined && retryAfter > POLL_INITIAL_INTERVAL_MS) {
+          console.error(retryAfterGuidance(Date.now() + retryAfter, response.status, serverExpiry));
+          process.exit(1);
+        }
+        await waitUntil(Date.now() + (retryAfter ?? 0));
+      } else if (response) {
+        if (handleResult(response.status, response.data)) return;
+        confirmedPending = isConfirmedPending(response.status, response.data);
+        if (response.data?.status === 'processing') {
+          recheckUntil ??= Date.now() + PROCESSING_RECHECK_MS;
+          if (Date.now() + POLL_INITIAL_INTERVAL_MS < recheckUntil) {
+            process.stdout.write('.');
+            await waitUntil(Date.now() + POLL_INITIAL_INTERVAL_MS);
+            continue;
+          }
+        }
+      }
+      break;
     }
-    if (response && !isTransientHttpStatus(response.status) && handleResult(response.status, response.data)) return;
-    confirmedPending = response !== undefined && isConfirmedPending(response.status, response.data);
     if (!confirmedPending) {
       console.error(`\n\n${unconfirmedResultMessage}`);
       process.exit(1);
     }
   }
 
-  await waitUntil(deadline);
+  // Also outlast a short Retry-After, so that an immediate re-run cannot send a request too early.
+  await waitUntil(Math.max(deadline, retryAfterUntil));
   const mayContinue = trackingAvailable && serverExpiry !== undefined && Date.now() < recoveryDeadline;
   if (!mayContinue && (observedStatus !== undefined || !confirmedPending)) {
     console.error(`\n\nSession polling timed out. ${unconfirmedResultMessage}`);

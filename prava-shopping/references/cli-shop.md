@@ -77,7 +77,7 @@ prava shop quote --variant-id "gid://shopify/ProductVariant/1555…" --merchant 
 ## `prava shop checkout`
 
 Pay for a quoted checkout session with a tokenized card. Get the token + cryptogram from
-`prava sessions create` → (user approves) → `prava sessions poll` for the quote's exact total.
+`prava sessions create` → show the URL → `prava sessions poll` (waits for approval) for the quote's exact total.
 The wallet binds the charge to the quoted amount — you do **not** pass an amount here.
 
 | Flag | Req | Notes |
@@ -134,7 +134,7 @@ prava shop search  --query "coffee" --intent "<the user's full request>"
 prava shop product --product-id "<id>" --merchant <m>     # STOP — user confirms the seller/variant
 prava shop address list                                   # ensure a default address (else dashboard / address add)
 prava shop quote   --variant-id "<vid>" --merchant <m> --yes   # ships to default; --address-id <id> to pick
-# → mint a card session for the quoted total, user approves, poll for the token:
+# → mint a card session for the quoted total, show the URL, and poll right away (it waits for approval):
 prava sessions create --total-amount "<total>" --currency USD --merchant-name "<m>" \
   --merchant-url "https://<m>" --merchant-country US \
   --product '{"description":"<title>","unit_price":"<total>","quantity":1}'

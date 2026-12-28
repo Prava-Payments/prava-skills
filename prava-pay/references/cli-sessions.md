@@ -112,8 +112,8 @@ The payment URL contains a JWT session token. It will be a long URL — this is 
 - Transient network errors and incomplete server responses are retried within that window.
 - `sessions create` prints the server-provided `Expires at` and records an absolute local polling limit in a separate session metadata file. When that timestamp is missing or malformed, it prints that expiry is unavailable and limits recovery to 10 minutes from creation. Polling an older session with no local record gets one 10-minute recovery window, retained across invocations when metadata storage works.
 - If metadata storage fails or the metadata is unreadable or malformed, the CLI still allows one bounded poll without trusting the stored timestamps. If it times out, stop and tell the user; do not automatically poll again or create a replacement session.
-- A local 10-minute polling timeout does not confirm server expiry. Re-poll the same ID only while its recorded server expiry is still in the future and the CLI says recovery may continue. After a saved deadline has passed, an explicit poll makes one bounded lookup for an already completed result, then stops if none is available. Credentials may no longer be available after expiry. Never create a replacement without explicit user confirmation.
-- If the server's `Retry-After` extends beyond the remaining polling budget, the CLI exits promptly and prints the wait-until time. The CLI does not remember that time between runs, so do not poll again before it, or automatically create a replacement session.
+- A local 10-minute polling timeout does not confirm server expiry. Re-poll the same ID only while its recorded server expiry is still in the future and the CLI says recovery may continue. After a saved deadline has passed, an explicit poll makes one bounded lookup for an already completed result, then stops if none is available. If the server answers `processing`, the lookup is rechecked for up to 30 seconds. Credentials may no longer be available after expiry. Never create a replacement without explicit user confirmation.
+- If the server's `Retry-After` is longer than 3 seconds and extends beyond the remaining polling budget, the CLI exits promptly and prints the wait-until time. The CLI does not remember that time between runs, so do not poll again before it, or automatically create a replacement session.
 - A server `expired` status confirms expiry and ends polling immediately. The legacy CLI text "Session expired. Run `prava sessions create` again." is only a local timeout, not proof of server expiry; stop and ask the user before replacing it.
 - The returned credentials (token + cryptogram) have a **30-minute TTL** after issuance.
 
@@ -146,7 +146,7 @@ before `sessions create` — but it's good practice.
 | Server reports `completed` or `awaiting_result` without credentials the CLI can use (polling continues) | "The server reported status ... without credentials the CLI can use..." | – |
 | Local timeout (up to 10 min) | "Session polling timed out..." with bounded recovery guidance | 1 |
 | Server confirms `expired` or recorded expiry passes | "Server confirmed the session expired..." or "Session expiry has passed..." | 1 |
-| `Retry-After` exceeds the polling budget | "Rate limited (HTTP 429, Retry-After)..." or "Service temporarily unavailable (HTTP 503, Retry-After)..." | 1 |
+| `Retry-After` is over 3 seconds and exceeds the polling budget | "Rate limited (HTTP 429, Retry-After)..." or "Service temporarily unavailable (HTTP 503, Retry-After)..." | 1 |
 | Recovery window ends, or the single later lookup finishes, without a clear answer | "...The payment result could not be confirmed..." | 1 |
 | Other non-retryable HTTP status | "Session polling failed..." | 1 |
 | Response belongs to a different session | "Invalid session result response..." | 1 |
@@ -164,7 +164,7 @@ before `sessions create` — but it's good practice.
 | "The server reported status ... without credentials the CLI can use..." | An approval may already exist, but neither it nor a merchant payment is confirmed. If the poll ends without credentials, tell the user this status and the final message; never replace the session automatically |
 | "...The payment result could not be confirmed..." | An approved payment may already exist. Stop; tell the user; ask before checking again or replacing |
 | Expiry missing, unavailable, passed, or server-confirmed | Stop polling; tell the user; ask before any replacement. If the user reports approval, make the one bounded lookup first |
-| `Retry-After` exceeds the polling budget | Stop promptly; tell the user the server's wait-until time. Do not retry before then or automatically replace the session |
+| `Retry-After` is over 3 seconds and exceeds the polling budget | Stop promptly; tell the user the server's wait-until time. Do not retry before then or automatically replace the session |
 | Legacy CLI says "Session expired. Run `prava sessions create` again." | Treat as local timeout with unverified expiry; stop and ask before replacement |
 | "Tokenization failed." | Terminal. Do not re-poll and do not create another session automatically; tell the user |
 | HTTP 404, 401/403, other permanent HTTP status, mismatched session ID, or unreadable credentials | Stop; tell the user. Do not automatically re-poll or replace the session |

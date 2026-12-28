@@ -391,6 +391,7 @@ describe('sessionsPollCommand over real HTTP and decryption', () => {
     const r = await poll(send(503, {}, { 'retry-after': '700' }));
     expect(r.text).toContain('Do not retry before');
     expect(r.text).not.toContain('may still be payable');
+    expect(r.text).toContain('an approved payment may already exist');
   });
 
   describe.each([['known', true], ['unknown', false]])('with %s server expiry', (_expiry, known) => {
@@ -416,6 +417,9 @@ describe('sessionsPollCommand over real HTTP and decryption', () => {
       ['completed with a partial payload, then HTTP 503', [session('completed', { encrypted_payload: { iv: 'x' } }), send(503, {})]],
       ['awaiting_result, then pending', [session('awaiting_result'), pending]],
       ['an unrecognised status', [session('something_new')]],
+      ['pending, then processing', [session('pending'), session('processing')]],
+      ['HTTP 202 processing', [send(202, { status: 'processing' })]],
+      ['a short Retry-After on the final check', [pending, pending, pending, send(429, {}, { 'retry-after': '1' })]],
     ])('does not report expiry or failure after %s', async (_name, handlers, timeout) => {
       vi.stubEnv('PRAVA_TIMEOUT_MS', timeout);
       const r = await pollToDeadline(...handlers);
@@ -426,8 +430,9 @@ describe('sessionsPollCommand over real HTTP and decryption', () => {
       expect(r.text).not.toMatch(/expiry has passed|session expired|Tokenization failed|Re-run|Card tokenized/);
     });
 
-    it.each(['pending', 'processing'])('keeps the ordinary timeout for a session that stays %s', async (status) => {
-      const r = await pollToDeadline(session(status));
+    it.each([['pending', session('pending')], ['HTTP 202 without a status', send(202, {})]])(
+      'keeps the ordinary timeout for a session that stays %s', async (_name, handler) => {
+      const r = await pollToDeadline(handler);
       expect(r.text).toContain(known ? 'Session expiry has passed' : 'session expiry is unconfirmed');
       expect(r.text).not.toMatch(/approv/);
     });
@@ -521,6 +526,91 @@ describe('sessionsPollCommand over real HTTP and decryption', () => {
     const r = await poll(session('completed'), send(503, {}));
     expect(r.text).toContain("reported status 'completed'");
     expect(r.text).toContain('Re-run `prava sessions poll --session-id ses_test` only before that expiry');
+  });
+
+  describe('post-deadline lookup', () => {
+    const past = async () => {
+      const deadline = new Date(Date.now() - 1_000).toISOString();
+      await saveRecord({ deadline, serverExpiresAt: deadline });
+    };
+
+    it('keeps checking briefly while the result is processing', async () => {
+      await past();
+      const r = await poll(session('processing'), session('processing'), completed());
+      expect(r.error).toBeUndefined();
+      expect(r.at).toHaveLength(3);
+      expect(r.at[2] - r.at[0]).toBeGreaterThanOrEqual(6_000);
+      expect(r.text).toContain('4000SYNTHETIC0001');
+    });
+
+    it.each([
+      ['answers', session('processing')],
+      ['answers slowly', ((res) => { setTimeout(() => session('processing')(res), 8_000); }) as Handler],
+    ])('stops after a fixed time when an endless processing result %s', async (_name, handler) => {
+      await past();
+      const r = await poll(handler);
+      expect(r.error).toBe('EXIT_1');
+      expect(r.at.length).toBeLessThanOrEqual(11);
+      expect(r.elapsed).toBeLessThan(42_000);
+      expect(r.text).toContain('an approved payment may already exist');
+      expect(r.text).not.toContain('expiry has passed');
+    });
+
+    it('bounds a request that hangs while rechecking', async () => {
+      await past();
+      const r = await poll(session('processing'), hang);
+      expect(r.at).toHaveLength(2);
+      expect(r.elapsed).toBeLessThan(32_000);
+      expect(r.text).toContain('an approved payment may already exist');
+    });
+
+    it.each([
+      ['a long Retry-After', send(429, {}, { 'retry-after': '20' }), 'Do not retry before'],
+      ['failed', session('failed'), 'Tokenization failed.'],
+      ['another session', send(200, { session_id: 'ses_other', status: 'processing' }), 'Invalid session result'],
+    ])('stops rechecking on %s', async (_name, handler, message) => {
+      await past();
+      const r = await poll(session('processing'), handler, completed());
+      expect(r.error).toBe('EXIT_1');
+      expect(r.at).toHaveLength(2);
+      expect(r.text).toContain(message);
+    });
+
+    it('does not repeat the lookup or exit early for a short Retry-After', async () => {
+      await past();
+      const r = await poll(send(503, {}, { 'retry-after': '2' }), completed());
+      expect(r.at).toHaveLength(1);
+      expect(r.elapsed).toBeGreaterThanOrEqual(2_000);
+      expect(r.text).toContain('an approved payment may already exist');
+      expect(r.text).not.toContain('Do not retry before');
+    });
+  });
+
+  it.each([
+    ['1', undefined, true],
+    ['3', '1000', true], // the wait outlasts the 1s final-check window
+    ['4', undefined, false],
+  ])('handles Retry-After: %s on the final check of a session that can continue', async (header, timeout, recoverable) => {
+    vi.stubEnv('PRAVA_TIMEOUT_MS', timeout);
+    const serverExpiresAt = new Date(Date.now() + 900_000).toISOString();
+    await saveRecord({ deadline: serverExpiresAt, serverExpiresAt });
+    // The first response moves the next request to the final check, about 4s (or 1s) before the deadline.
+    const final = timeout ? '595' : '592.9';
+    let limitedAt = 0;
+    const start = Date.now();
+    const r = await poll(send(429, {}, { 'retry-after': final }), (res) => {
+      limitedAt = Date.now() - start;
+      send(429, {}, { 'retry-after': header })(res);
+    });
+    expect(r.at).toHaveLength(2);
+    if (recoverable) {
+      expect(r.text).toContain('Re-run `prava sessions poll');
+      expect(r.text).not.toContain('Do not retry before');
+      expect(r.elapsed).toBeGreaterThanOrEqual(limitedAt + Number(header) * 1_000); // no early re-run
+    } else {
+      expect(r.text).toContain('Do not retry before');
+      expect(r.text).not.toContain('Re-run');
+    }
   });
 
   it('waits up to the configured request timeout for a slow post-deadline result', async () => {

@@ -33,29 +33,17 @@ export function generateKeyPair(): KeyPair {
 }
 
 /**
- * Check that a locally stored value is an Ed25519 private key signRequest() can use.
+ * Check that the stored values are a matching Ed25519 pair in the DER formats used by generateKeyPair().
  * Never throws, so key material and raw crypto errors cannot leak through an exception.
  */
-export function isUsablePrivateKey(value: unknown): value is string {
-  if (typeof value !== 'string') return false;
-  try {
-    const key = createPrivateKey({ key: Buffer.from(value, 'base64'), format: 'der', type: 'pkcs8' });
-    return key.asymmetricKeyType === 'ed25519';
-  } catch {
-    return false;
-  }
-}
-
-/** Validate the stored Ed25519 pair in the same DER formats used by generateKeyPair(). */
 export function isMatchingKeyPair(privateValue: unknown, publicValue: unknown): boolean {
-  if (typeof publicValue !== 'string' || !isUsablePrivateKey(privateValue)) return false;
+  if (typeof privateValue !== 'string' || typeof publicValue !== 'string') return false;
   try {
     const privateKey = createPrivateKey({ key: Buffer.from(privateValue, 'base64'), format: 'der', type: 'pkcs8' });
     const publicKey = createPublicKey({ key: Buffer.from(publicValue, 'base64'), format: 'der', type: 'spki' });
-    if (publicKey.asymmetricKeyType !== 'ed25519') return false;
+    if (privateKey.asymmetricKeyType !== 'ed25519' || publicKey.asymmetricKeyType !== 'ed25519') return false;
     const derived = createPublicKey(privateKey).export({ type: 'spki', format: 'der' });
-    const stored = publicKey.export({ type: 'spki', format: 'der' });
-    return Buffer.isBuffer(derived) && Buffer.isBuffer(stored) && derived.equals(stored);
+    return derived.equals(publicKey.export({ type: 'spki', format: 'der' }));
   } catch {
     return false;
   }

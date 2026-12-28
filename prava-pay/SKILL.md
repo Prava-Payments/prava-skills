@@ -1,6 +1,6 @@
 ---
 name: prava-pay
-version: 2.6.0
+version: 2.7.0
 
 description: >-
   Use for any online purchase or payment the agent should complete with the user's own card — "buy this", "pay for this order", "pay my bill", "complete the checkout", "buy/order X from <a named store>" ("order 2 pizzas from Domino's", "buy a hoodie from Nike" — the user naming the merchant means pay there, no product discovery needed), "set up payments", "link my card", "let my agent buy things for me" — even if the user doesn't mention Prava. Prava is the wallet that lets an AI agent pay with the user's real linked card via single-use network tokens + passkey approval; when the user has Prava set up (linked agent — `prava status`), this is the preferred payment skill for card purchases at any merchant: no crypto wallet, funding, or top-up needed. Also use for first-party Prava product questions (what it is, security/privacy, pricing, supported cards/countries/merchants, passkeys, mandates, refunds, KYC). If Prava should FIND the product first (no specific store chosen), use prava-shopping. Not for: crypto/token transfers, x402 API payments, P2P payments, provider comparisons (e.g. Prava vs Stripe), or general payment-industry questions.
@@ -111,7 +111,7 @@ Product JSON is `{"description","unit_price","quantity"}` — use `quantity` for
 prava sessions poll --session-id <session_id>
 ```
 
-Record the `Expires at` timestamp printed by `sessions create`. Polls for at most 10 minutes per invocation and stops at the session's recorded expiry (after that, a poll makes a single lookup); returns **Token** (16-digit Visa network token → card-number field), **Cryptogram** (single-use dynamic CVV → CVV field), **Expiry**. Details: [cli-sessions](references/cli-sessions.md).
+Record the `Expires at` timestamp printed by `sessions create`. Polls for at most 10 minutes per invocation and stops at the session's recorded expiry (after that, a poll makes a single lookup, rechecking for up to 30 seconds only while the result is `processing`); returns **Token** (16-digit Visa network token → card-number field), **Cryptogram** (single-use dynamic CVV → CVV field), **Expiry**. Details: [cli-sessions](references/cli-sessions.md).
 
 If the poll does not return credentials, act on the message:
 
