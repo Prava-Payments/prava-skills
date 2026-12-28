@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { generateKeyPair } from '../../crypto/keys.js';
@@ -29,6 +30,9 @@ const completed = result(200, {
   encrypted_payload: { ephemeral_public_key: 'nonce', iv: 'iv', auth_tag: 'tag', data: 'ciphertext' },
 });
 
+const recordName = (agentId: string, sessionId: string) =>
+  `${createHash('sha256').update(agentId).update('\0').update(sessionId).digest('hex')}.json`;
+
 describe('sessionsPollCommand HTTP errors', () => {
   let dir: string;
   let logs: string[];
@@ -41,8 +45,9 @@ describe('sessionsPollCommand HTTP errors', () => {
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'prava-session-poll-'));
     process.env.PRAVA_STATE_DIR = dir;
+    const keys = generateKeyPair();
     writeFileSync(join(dir, 'agent.json'), JSON.stringify({
-      privateKey: generateKeyPair().privateKey, publicKey: 'public', linkId: 'link', name: 'Test',
+      privateKey: keys.privateKey, publicKey: keys.publicKey, linkId: 'link', name: 'Test',
       linked: true, agentId: 'agent_test',
     }));
     vi.useFakeTimers();
@@ -65,8 +70,18 @@ describe('sessionsPollCommand HTTP errors', () => {
     write.mockRestore();
     vi.useRealTimers();
     delete process.env.PRAVA_STATE_DIR;
+    chmodSync(dir, 0o700);
     rmSync(dir, { recursive: true, force: true });
   });
+
+  function recordPath(sessionId = 'ses_test', agentId = 'agent_test') {
+    return join(dir, 'session-polls', recordName(agentId, sessionId));
+  }
+
+  function seedRecord(record: { deadline: string; serverExpiresAt?: string }) {
+    mkdirSync(join(dir, 'session-polls'), { mode: 0o700 });
+    writeFileSync(recordPath(), JSON.stringify(record), { mode: 0o600 });
+  }
 
   async function run(ticks: number) {
     const { sessionsPollCommand } = await import('../sessions.js');
@@ -81,6 +96,312 @@ describe('sessionsPollCommand HTTP errors', () => {
     await run(3_000);
     expect(mock.requests).toBe(1);
     expect(errors.join(' ')).toContain('Session not found');
+  });
+
+  it('prints the server expiry on create and records it without changing existing output', async () => {
+    const expiresAt = new Date(Date.now() + 15 * 60_000).toISOString();
+    mock.responses = [result(201, { session_id: 'ses_test', payment_url: 'https://example.test/pay', expires_at: expiresAt })];
+    const { sessionsCreateCommand } = await import('../sessions.js');
+    await sessionsCreateCommand({ totalAmount: '1.00', currency: 'USD', merchantName: 'Test',
+      merchantUrl: 'https://example.test', merchantCountry: 'US', product: ['{"description":"Test","unit_price":"1.00"}'] });
+    expect(logs.join(' ')).toContain(`Expires at: ${expiresAt}`);
+    expect(logs.join(' ')).toContain('Session ID: ses_test');
+    expect(logs.join(' ')).toContain('Payment URL: https://example.test/pay');
+    const record = JSON.parse(readFileSync(recordPath(), 'utf8'));
+    expect(record).toEqual({ deadline: expiresAt, serverExpiresAt: expiresAt });
+    expect(JSON.parse(readFileSync(join(dir, 'agent.json'), 'utf8')).sessionPolls).toBeUndefined();
+    expect(statSync(join(dir, 'session-polls')).mode & 0o777).toBe(0o700);
+    expect(statSync(recordPath()).mode & 0o777).toBe(0o600);
+    expect(readFileSync(recordPath(), 'utf8')).not.toContain(JSON.parse(readFileSync(join(dir, 'agent.json'), 'utf8')).privateKey);
+  });
+
+  it('uses a finite creation-time recovery window for a malformed server expiry', async () => {
+    mock.responses = [result(201, { session_id: 'ses_test', payment_url: 'https://example.test/pay', expires_at: '2026-02-30T12:00:00Z' })];
+    const { sessionsCreateCommand } = await import('../sessions.js');
+    await sessionsCreateCommand({ totalAmount: '1.00', currency: 'USD', merchantName: 'Test',
+      merchantUrl: 'https://example.test', merchantCountry: 'US', product: ['{"description":"Test","unit_price":"1.00"}'] });
+    const record = JSON.parse(readFileSync(recordPath(), 'utf8'));
+    expect(record.serverExpiresAt).toBeUndefined();
+    expect(record.deadline).toBe(new Date(Date.now() + 600_000).toISOString());
+    expect(logs.join(' ')).toContain('Expires at: unavailable');
+  });
+
+  it('shows a created session even when local metadata storage is read-only', async () => {
+    chmodSync(dir, 0o500);
+    mock.responses = [result(201, { session_id: 'ses_test', payment_url: 'https://example.test/pay',
+      expires_at: new Date(Date.now() + 900_000).toISOString() })];
+    const { sessionsCreateCommand } = await import('../sessions.js');
+    await sessionsCreateCommand({ totalAmount: '1.00', currency: 'USD', merchantName: 'Test',
+      merchantUrl: 'https://example.test', merchantCountry: 'US', product: ['{"description":"Test","unit_price":"1.00"}'] });
+    expect(logs.join(' ')).toContain('Session ID: ses_test');
+    expect(logs.join(' ')).toContain('Payment URL: https://example.test/pay');
+    expect(errors.join(' ')).toContain('could not save the polling deadline');
+    expect(errors.join(' ')).toContain('do not automatically poll again or create a replacement');
+  });
+
+  it('shows a created session when agent.json itself is read-only', async () => {
+    chmodSync(join(dir, 'agent.json'), 0o400);
+    mock.responses = [result(201, { session_id: 'ses_test', payment_url: 'https://example.test/pay',
+      expires_at: new Date(Date.now() + 900_000).toISOString() })];
+    const { sessionsCreateCommand } = await import('../sessions.js');
+    await sessionsCreateCommand({ totalAmount: '1.00', currency: 'USD', merchantName: 'Test',
+      merchantUrl: 'https://example.test', merchantCountry: 'US', product: ['{"description":"Test","unit_price":"1.00"}'] });
+    expect(logs.join(' ')).toContain('Session ID: ses_test');
+    expect(logs.join(' ')).toContain('Payment URL: https://example.test/pay');
+  });
+
+  it('retains five independently created session records without rewriting agent credentials', async () => {
+    const original = readFileSync(join(dir, 'agent.json'), 'utf8');
+    const expiresAt = new Date(Date.now() + 900_000).toISOString();
+    mock.responses = Array.from({ length: 5 }, (_, i) => result(201, {
+      session_id: `ses_${i}`, payment_url: `https://example.test/${i}`, expires_at: expiresAt,
+    }));
+    const { sessionsCreateCommand } = await import('../sessions.js');
+    const opts = { totalAmount: '1.00', currency: 'USD', merchantName: 'Test',
+      merchantUrl: 'https://example.test', merchantCountry: 'US', product: ['{"description":"Test","unit_price":"1.00"}'] };
+    await Promise.all(Array.from({ length: 5 }, () => sessionsCreateCommand(opts)));
+    expect(readdirSync(join(dir, 'session-polls'))).toHaveLength(5);
+    expect(readFileSync(join(dir, 'agent.json'), 'utf8')).toBe(original);
+  });
+
+  it('never restores stale credentials after agent.json is replaced during creation', async () => {
+    let finish!: (value: unknown) => void;
+    const pending = new Promise<unknown>((resolve) => { finish = resolve; });
+    mock.responses = [pending];
+    const { sessionsCreateCommand } = await import('../sessions.js');
+    const create = sessionsCreateCommand({ totalAmount: '1.00', currency: 'USD', merchantName: 'Test',
+      merchantUrl: 'https://example.test', merchantCountry: 'US', product: ['{"description":"Test","unit_price":"1.00"}'] });
+    const replacementKeys = generateKeyPair();
+    const replacement = { ...replacementKeys, linkId: 'new-link', name: 'Replacement', linked: true, agentId: 'new-agent' };
+    writeFileSync(join(dir, 'agent.json'), JSON.stringify(replacement));
+    finish(result(201, { session_id: 'ses_test', payment_url: 'https://example.test/pay',
+      expires_at: new Date(Date.now() + 900_000).toISOString() }));
+    await create;
+    expect(JSON.parse(readFileSync(join(dir, 'agent.json'), 'utf8'))).toEqual(replacement);
+    expect(JSON.parse(readFileSync(recordPath(), 'utf8')).serverExpiresAt).toBeDefined();
+  });
+
+  it('does not extend the first deadline when the same session is created twice', async () => {
+    const firstExpiry = new Date(Date.now() + 300_000).toISOString();
+    const laterExpiry = new Date(Date.now() + 900_000).toISOString();
+    mock.responses = [result(201, { session_id: 'ses_test', payment_url: 'https://example.test/pay', expires_at: firstExpiry }),
+      result(201, { session_id: 'ses_test', payment_url: 'https://example.test/pay', expires_at: laterExpiry })];
+    const { sessionsCreateCommand } = await import('../sessions.js');
+    const opts = { totalAmount: '1.00', currency: 'USD', merchantName: 'Test',
+      merchantUrl: 'https://example.test', merchantCountry: 'US', product: ['{"description":"Test","unit_price":"1.00"}'] };
+    await Promise.all([sessionsCreateCommand(opts), sessionsCreateCommand(opts)]);
+    expect(JSON.parse(readFileSync(recordPath(), 'utf8')).deadline).toBe(firstExpiry);
+  });
+
+  it('scopes records by agent and hashes session IDs before using them as filenames', async () => {
+    const unusualId = '../ses_test/../../outside';
+    const expiresAt = new Date(Date.now() + 900_000).toISOString();
+    mock.responses = [result(201, { session_id: unusualId, payment_url: 'https://example.test/pay', expires_at: expiresAt })];
+    const { sessionsCreateCommand } = await import('../sessions.js');
+    const opts = { totalAmount: '1.00', currency: 'USD', merchantName: 'Test',
+      merchantUrl: 'https://example.test', merchantCountry: 'US', product: ['{"description":"Test","unit_price":"1.00"}'] };
+    await sessionsCreateCommand(opts);
+    expect(readdirSync(join(dir, 'session-polls'))).toEqual([recordName('agent_test', unusualId)]);
+    const agentPath = join(dir, 'agent.json');
+    const agent = JSON.parse(readFileSync(agentPath, 'utf8'));
+    agent.agentId = 'other-agent';
+    writeFileSync(agentPath, JSON.stringify(agent));
+    mock.responses = [result(201, { session_id: unusualId, payment_url: 'https://example.test/pay', expires_at: expiresAt })];
+    await sessionsCreateCommand(opts);
+    expect(readdirSync(join(dir, 'session-polls')).sort()).toEqual(
+      [recordName('agent_test', unusualId), recordName('other-agent', unusualId)].sort(),
+    );
+  });
+
+  it('rejects a mismatched key pair before creating a session', async () => {
+    const statePath = join(dir, 'agent.json');
+    const state = JSON.parse(readFileSync(statePath, 'utf8'));
+    state.publicKey = generateKeyPair().publicKey;
+    writeFileSync(statePath, JSON.stringify(state));
+    const { sessionsCreateCommand } = await import('../sessions.js');
+    await expect(sessionsCreateCommand({ totalAmount: '1.00', currency: 'USD', merchantName: 'Test',
+      merchantUrl: 'https://example.test', merchantCountry: 'US', product: ['{"description":"Test","unit_price":"1.00"}'] })).rejects.toThrow('EXIT_2');
+    expect(mock.requests).toBe(0);
+    expect(errors.join(' ')).toContain('signing key pair');
+  });
+
+  it('stops at the recorded server expiry and does not reset the budget on a second invocation', async () => {
+    const expiresAt = new Date(Date.now() + 5_000).toISOString();
+    seedRecord({ deadline: expiresAt, serverExpiresAt: expiresAt });
+    mock.responses = [result(200, { status: 'pending' })];
+    await run(5_000);
+    const count = mock.requests;
+    expect(errors.join(' ')).toContain('Session expiry has passed');
+    const { sessionsPollCommand } = await import('../sessions.js');
+    await expect(sessionsPollCommand({ sessionId: 'ses_test' })).rejects.toThrow('EXIT_1');
+    expect(mock.requests).toBe(count);
+  });
+
+  it('permits recovery after the local timeout only before the server expiry', async () => {
+    const expiresAt = new Date(Date.now() + 660_000).toISOString();
+    seedRecord({ deadline: expiresAt, serverExpiresAt: expiresAt });
+    mock.responses = Array.from({ length: 100 }, () => result(200, { status: 'pending' }));
+    await run(600_000);
+    expect(errors.join(' ')).toContain('Re-run `prava sessions poll');
+    mock.responses = [completed];
+    const { sessionsPollCommand } = await import('../sessions.js');
+    const poll = sessionsPollCommand({ sessionId: 'ses_test' });
+    await vi.advanceTimersByTimeAsync(3_000);
+    await poll;
+    expect(logs.join(' ')).toContain('Card tokenized');
+  });
+
+  it('ends unknown-expiry recovery after one finite window across invocations', async () => {
+    mock.responses = Array.from({ length: 100 }, () => result(200, { status: 'pending' }));
+    await run(600_000);
+    const count = mock.requests;
+    expect(errors.join(' ')).toContain('expiry is unconfirmed');
+    const { sessionsPollCommand } = await import('../sessions.js');
+    await expect(sessionsPollCommand({ sessionId: 'ses_test' })).rejects.toThrow('EXIT_1');
+    expect(mock.requests).toBe(count);
+  });
+
+  it('sanitizes failed metadata writes during polling and stops recovery guidance', async () => {
+    writeFileSync(join(dir, 'session-polls'), 'blocks metadata directory');
+    mock.responses = Array.from({ length: 100 }, () => result(200, { status: 'pending' }));
+    await run(600_000);
+    expect(errors.join(' ')).toContain('polling deadline storage is unavailable');
+    expect(errors.join(' ')).toContain('Stop polling');
+    expect(errors.join(' ')).not.toMatch(/EEXIST|stack|blocks metadata directory|Re-run/);
+  });
+
+  it('does not write agent.json or expose failed credential-file writes during polling', async () => {
+    const { AgentStore } = await import('../../storage/agent-store.js');
+    const save = vi.spyOn(AgentStore.prototype, 'save').mockImplementation(() => {
+      throw new Error('SYNTHETIC-FILESYSTEM-SECRET');
+    });
+    try {
+      mock.responses = [completed];
+      const { sessionsPollCommand } = await import('../sessions.js');
+      const poll = sessionsPollCommand({ sessionId: 'ses_test' });
+      await vi.advanceTimersByTimeAsync(3_000);
+      await poll;
+      expect(logs.join(' ')).toContain('Card tokenized');
+      expect(errors.join(' ')).not.toContain('SYNTHETIC-FILESYSTEM-SECRET');
+      expect(save).not.toHaveBeenCalled();
+    } finally {
+      save.mockRestore();
+    }
+  });
+
+  it('does not abandon Retry-After when a timer wakes 1ms early', async () => {
+    const originalTimer = globalThis.setTimeout;
+    let timers = 0;
+    const early = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((callback, delay, ...args) =>
+      originalTimer(callback, Math.max(0, Number(delay) - (++timers === 2 ? 1 : 0)), ...args)) as typeof setTimeout);
+    try {
+      mock.responses = [result(503, {}, { 'retry-after': '8' }), completed];
+      const { sessionsPollCommand } = await import('../sessions.js');
+      let settled = false;
+      const poll = sessionsPollCommand({ sessionId: 'ses_test' }).then(
+        () => { settled = true; }, () => { settled = true; },
+      );
+      await vi.advanceTimersByTimeAsync(10_999);
+      expect(mock.requests).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      const settledAtRetry = settled;
+      if (!settled) await vi.advanceTimersByTimeAsync(600_000);
+      await poll;
+      expect(settledAtRetry).toBe(true);
+      expect(mock.requests).toBe(2);
+    } finally {
+      early.mockRestore();
+    }
+  });
+
+  it('waits through an early wake on the final deadline wait', async () => {
+    const expiresAt = new Date(Date.now() + 5_000).toISOString();
+    seedRecord({ deadline: expiresAt, serverExpiresAt: expiresAt });
+    const originalTimer = globalThis.setTimeout;
+    let timers = 0;
+    const early = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((callback, delay, ...args) =>
+      originalTimer(callback, Math.max(0, Number(delay) - (++timers === 2 ? 1 : 0)), ...args)) as typeof setTimeout);
+    try {
+      mock.responses = [result(200, { status: 'pending' })];
+      const { sessionsPollCommand } = await import('../sessions.js');
+      let settled = false;
+      const poll = sessionsPollCommand({ sessionId: 'ses_test' }).catch((error: Error) => {
+        settled = true;
+        expect(error.message).toBe('EXIT_1');
+      });
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await poll;
+      expect(settled).toBe(true);
+      expect(errors.join(' ')).toContain('Session expiry has passed');
+    } finally {
+      early.mockRestore();
+    }
+  });
+
+  it('stops without a request when the stored expiry record is malformed', async () => {
+    seedRecord({ deadline: 'not-a-date', serverExpiresAt: 'also-bad' });
+    const { sessionsPollCommand } = await import('../sessions.js');
+    await expect(sessionsPollCommand({ sessionId: 'ses_test' })).rejects.toThrow('EXIT_1');
+    expect(mock.requests).toBe(0);
+    expect(errors.join(' ')).toContain('local polling record is unusable');
+  });
+
+  it('stops immediately on a server expired status', async () => {
+    mock.responses = [result(200, { status: 'expired' }), completed];
+    await run(3_000);
+    expect(mock.requests).toBe(1);
+    expect(errors.join(' ')).toContain('Server confirmed the session expired');
+  });
+
+  it.each([400, 410, 422])('does not recommend re-polling permanent HTTP %i', async (status) => {
+    mock.responses = [result(status, { error: { message: 'SECRET' } })];
+    await run(3_000);
+    expect(errors.join(' ')).toContain('Stop polling');
+    expect(errors.join(' ')).not.toMatch(/Re-run|SECRET/);
+  });
+
+  it('does not recommend re-polling a mismatched ID or decryption failure', async () => {
+    mock.responses = [result(200, { session_id: 'other', status: 'pending' })];
+    await run(3_000);
+    expect(errors.join(' ')).toContain('Stop polling');
+    mock.responses = [completed];
+    mock.decryptError = true;
+    await run(3_000);
+    expect(errors.join(' ')).not.toContain('Re-run');
+  });
+
+  it.each([429, 503])('honors Retry-After on HTTP %i without growing later backoff', async (status) => {
+    mock.responses = [result(status, {}, { 'retry-after': '60' }), result(503, {}), completed];
+    const { sessionsPollCommand } = await import('../sessions.js');
+    const poll = sessionsPollCommand({ sessionId: 'ses_test' });
+    await vi.advanceTimersByTimeAsync(62_999);
+    expect(mock.requests).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mock.requests).toBe(2);
+    await vi.advanceTimersByTimeAsync(6_750);
+    await poll;
+    expect(mock.requests).toBe(3);
+  });
+
+  it('treats HTTP 202 as pending without reading credentials', async () => {
+    mock.responses = [result(202, { status: 'completed', encrypted_payload: completed.data.encrypted_payload }), completed];
+    const { sessionsPollCommand } = await import('../sessions.js');
+    const poll = sessionsPollCommand({ sessionId: 'ses_test' });
+    await vi.advanceTimersByTimeAsync(7_500);
+    await poll;
+    expect(mock.decrypts).toBe(1);
+  });
+
+  it('makes a bounded final check inside the deadline when no Retry-After blocks it', async () => {
+    mock.responses = [result(429, {}, { 'retry-after': '590' }), result(200, { status: 'pending' }), completed];
+    const { sessionsPollCommand } = await import('../sessions.js');
+    const poll = sessionsPollCommand({ sessionId: 'ses_test' });
+    await vi.advanceTimersByTimeAsync(596_000);
+    await poll;
+    expect(mock.requests).toBe(3);
+    expect(logs.join(' ')).toContain('Card tokenized');
   });
 
   it.each([401, 403])('stops on HTTP %i authorization failure', async (status) => {

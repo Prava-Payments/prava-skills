@@ -92,9 +92,9 @@ describe('sessionsPollCommand over real HTTP and decryption', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  function seedAgent(privateKey: unknown) {
+  function seedAgent(privateKey: unknown, publicKey: unknown = keys.publicKey) {
     writeFileSync(join(dir, 'agent.json'), JSON.stringify({
-      privateKey, publicKey: keys.publicKey, linkId: 'link', name: 'Test', linked: true, agentId: 'agent_test',
+      privateKey, publicKey, linkId: 'link', name: 'Test', linked: true, agentId: 'agent_test',
     }));
   }
 
@@ -144,6 +144,17 @@ describe('sessionsPollCommand over real HTTP and decryption', () => {
     expect(gap).toBeGreaterThanOrEqual(timeout);
     expect(gap).toBeLessThan(timeout + 4_500 + 5_000); // + backoff + pump slack
   });
+
+  it.each(['not-a-number', '0', '-1', 'Infinity', '999999999999999999'])(
+    'does not spin when PRAVA_TIMEOUT_MS is %s', async (value) => {
+      vi.stubEnv('PRAVA_TIMEOUT_MS', value);
+      const r = await poll(send(503, {}), completed());
+      expect(r.error).toBeUndefined();
+      expect(r.at).toHaveLength(2);
+      expect(r.at[1] - r.at[0]).toBeGreaterThanOrEqual(4_500);
+      expect(r.text).toContain('4000SYNTHETIC0001');
+    },
+  );
 
   it.each([
     ['hung requests', hang],
@@ -220,8 +231,30 @@ describe('sessionsPollCommand over real HTTP and decryption', () => {
     expect(r.elapsed).toBeLessThan(3_000); // before the first poll interval
     // The whole output is this fixed line: no key, stack trace or raw exception text.
     expect(r.text).toBe(
-      'Invalid local agent configuration: the signing key is missing or unusable. No request was sent.',
+      'Invalid local agent configuration: the signing key pair is missing, unusable, or mismatched. No request was sent. Ask the user to contact Prava support; preserve the current agent credentials and any unresolved sessions.',
     );
+  });
+
+  it.each([
+    ['null', null],
+    ['mismatched', generateKeyPair().publicKey],
+    ['malformed', 'SYNTHETIC-INVALID-PUBLIC-KEY'],
+  ])('refuses to send a request with a %s public key', async (_name, publicKey) => {
+    seedAgent(keys.privateKey, publicKey);
+    const r = await poll(completed());
+    expect(r.error).toBe('EXIT_2');
+    expect(r.at).toHaveLength(0);
+    expect(r.text).toContain('signing key pair is missing, unusable, or mismatched');
+    expect(r.text).not.toContain('SYNTHETIC-INVALID-PUBLIC-KEY');
+  });
+
+  it('refuses to send a request when the public key field is absent', async () => {
+    writeFileSync(join(dir, 'agent.json'), JSON.stringify({
+      privateKey: keys.privateKey, linkId: 'link', name: 'Test', linked: true, agentId: 'agent_test',
+    }));
+    const r = await poll(completed());
+    expect(r.error).toBe('EXIT_2');
+    expect(r.at).toHaveLength(0);
   });
 
   it.each([
@@ -312,13 +345,19 @@ describe('sessionsPollCommand over real HTTP and decryption', () => {
     expect(gap).toBeLessThan(65_000);
   });
 
-  it('stops at the deadline when Retry-After is longer, and says to re-poll this session', async () => {
+  it('honors Retry-After on a real HTTP 503 response', async () => {
+    const r = await poll(send(503, {}, { 'retry-after': '60' }), completed());
+    expect(r.error).toBeUndefined();
+    expect(r.at[1] - r.at[0]).toBeGreaterThanOrEqual(60_000);
+    expect(r.text).toContain('4000SYNTHETIC0001');
+  });
+
+  it('stops at the deadline when Retry-After is longer', async () => {
     const r = await poll(send(429, {}, { 'retry-after': '3600' }), completed());
     expect(r.error).toBe('EXIT_1');
     expect(r.at).toHaveLength(1);
     expect(r.elapsed).toBeLessThan(605_000);
-    expect(r.text).toContain('prava sessions poll --session-id ses_test');
-    expect(r.text).toContain('Do not create another session');
-    expect(r.text).not.toContain('sessions create');
+    expect(r.text).toContain('Stop polling');
+    expect(r.text).toContain('ask before creating a replacement');
   });
 });

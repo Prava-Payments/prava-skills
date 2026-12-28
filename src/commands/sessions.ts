@@ -9,17 +9,35 @@
  */
 
 import { AgentStore } from '../storage/agent-store.js';
+import { SessionPollStore, type SessionPollRecord } from '../storage/session-poll-store.js';
 import { PravaClient } from '../http/client.js';
 import { decryptTokenPayload, type DecryptedToken, type EncryptedPayload } from '../crypto/decrypt.js';
-import { isUsablePrivateKey } from '../crypto/keys.js';
+import { isMatchingKeyPair } from '../crypto/keys.js';
 import { config } from '../config.js';
 
 const POLL_INITIAL_INTERVAL_MS = 3_000;
 const POLL_MAX_INTERVAL_MS = 20_000;
 const POLL_MAX_WAIT_MS = 10 * 60 * 1000; // 10 minutes
+const FINAL_CHECK_WINDOW_MS = 4_000;
+
+function expiryTime(value: unknown): number | undefined {
+  if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(value)) return undefined;
+  const year = Number(value.slice(0, 4));
+  const month = Number(value.slice(5, 7));
+  const day = Number(value.slice(8, 10));
+  const calendarDay = new Date(Date.UTC(year, month - 1, day));
+  if (calendarDay.getUTCFullYear() !== year || calendarDay.getUTCMonth() + 1 !== month || calendarDay.getUTCDate() !== day) return undefined;
+  const time = Date.parse(value);
+  return Number.isFinite(time) ? time : undefined;
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Timers may fire before their target; always re-check the clock. */
+async function waitUntil(target: number): Promise<void> {
+  while (Date.now() < target) await sleep(target - Date.now());
 }
 
 interface SessionCreateResponse {
@@ -60,6 +78,8 @@ function isEncryptedPayload(value: unknown): value is EncryptedPayload {
     .every((field) => typeof payload[field] === 'string' && payload[field].length > 0);
 }
 
+const invalidKeyPairMessage = 'Invalid local agent configuration: the signing key pair is missing, unusable, or mismatched. No request was sent. Ask the user to contact Prava support; preserve the current agent credentials and any unresolved sessions.';
+
 /**
  * Decrypt without letting an error escape: crypto errors are noise to the user, and a JSON parse
  * error quotes the decrypted plaintext (i.e. the credentials).
@@ -93,6 +113,11 @@ export async function sessionsCreateCommand(opts: {
     process.exit(2);
   }
 
+  if (!isMatchingKeyPair(data.privateKey, data.publicKey)) {
+    console.error(invalidKeyPairMessage);
+    process.exit(2);
+  }
+
   // Auto-check link status if not linked locally
   if (!data.linked) {
     const client = new PravaClient();
@@ -103,6 +128,11 @@ export async function sessionsCreateCommand(opts: {
       });
 
       if (response.data.status === 'approved' && response.data.agent_id) {
+        const current = store.load();
+        if (!current || current.privateKey !== data.privateKey || current.publicKey !== data.publicKey || current.linkId !== data.linkId) {
+          console.error('Local agent configuration changed during linking. Stop and check the current agent before creating a session.');
+          process.exit(2);
+        }
         data.linked = true;
         data.agentId = response.data.agent_id;
         data.linkedAt = new Date().toISOString();
@@ -115,6 +145,11 @@ export async function sessionsCreateCommand(opts: {
       console.error('Agent not linked. Run: prava setup --name "<name>"');
       process.exit(2);
     }
+  }
+
+  if (!data.agentId) {
+    console.error('Agent not linked. Check the current agent before creating a session.');
+    process.exit(2);
   }
 
   // Parse product JSON strings
@@ -163,12 +198,23 @@ export async function sessionsCreateCommand(opts: {
   }
 
   const session = sessionResponse.data;
+  const createdAt = Date.now();
+  const serverExpiry = expiryTime(session.expires_at);
+  const deadline = serverExpiry ?? createdAt + POLL_MAX_WAIT_MS;
 
   console.log(`\nSession created.`);
   console.log(`Session ID: ${session.session_id}`);
   console.log(`Payment URL: ${session.payment_url}`);
+  console.log(`Expires at: ${serverExpiry !== undefined ? session.expires_at : 'unavailable; polling is limited to 10 minutes from creation'}`);
   console.log(`\nShare this URL to complete card entry.`);
   console.log(`Run \`prava sessions poll --session-id ${session.session_id}\` to wait for card entry.`);
+  const saved = new SessionPollStore(store).createOrLoad(data.agentId, session.session_id, {
+    deadline: new Date(deadline).toISOString(),
+    ...(serverExpiry !== undefined ? { serverExpiresAt: session.expires_at } : {}),
+  });
+  if (saved.kind !== 'found') {
+    console.error('Warning: could not save the polling deadline locally. Keep this session ID and payment URL. If one poll invocation times out, stop and tell the user; do not automatically poll again or create a replacement session.');
+  }
 }
 
 export async function sessionsPollCommand(opts: {
@@ -188,24 +234,61 @@ export async function sessionsPollCommand(opts: {
   }
 
   // Check up front: inside the loop a bad key can surface as a TypeError, just like a network failure.
-  if (!isUsablePrivateKey(data.privateKey)) {
-    console.error('Invalid local agent configuration: the signing key is missing or unusable. No request was sent.');
+  if (!isMatchingKeyPair(data.privateKey, data.publicKey)) {
+    console.error(invalidKeyPairMessage);
     process.exit(2);
+  }
+
+  const now = Date.now();
+  const pollStore = new SessionPollStore(store);
+  let lookup = pollStore.load(data.agentId, opts.sessionId);
+  if (lookup.kind === 'missing') {
+    lookup = pollStore.createOrLoad(data.agentId, opts.sessionId, {
+      deadline: new Date(now + POLL_MAX_WAIT_MS).toISOString(),
+    });
+  }
+  if (lookup.kind === 'corrupt') {
+    console.error('The local polling record is unusable. Stop polling; tell the user and ask before creating a replacement session.');
+    process.exit(1);
+  }
+  const trackingAvailable = lookup.kind === 'found';
+  const pollRecord: SessionPollRecord = lookup.kind === 'found'
+    ? lookup.record : { deadline: new Date(now + POLL_MAX_WAIT_MS).toISOString() };
+  if (!trackingAvailable) {
+    console.error('Warning: polling deadline storage is unavailable. This is the only automatic poll attempt; if it times out, stop and tell the user. Do not automatically poll again or create a replacement session.');
+  }
+  const storedDeadline = expiryTime(pollRecord.deadline);
+  const serverExpiry = expiryTime(pollRecord.serverExpiresAt);
+  const recoveryDeadline = storedDeadline === undefined ? undefined : Math.min(storedDeadline, serverExpiry ?? Infinity);
+  if (recoveryDeadline === undefined || (pollRecord.serverExpiresAt && serverExpiry === undefined)) {
+    console.error('The local polling record is unusable. Stop polling; tell the user and ask before creating a replacement session.');
+    process.exit(1);
+  }
+  if (recoveryDeadline <= now) {
+    console.error(serverExpiry !== undefined && serverExpiry <= now
+      ? 'Session expiry has passed. Stop polling. Tell the user and ask before creating a replacement session.'
+      : 'The polling recovery window has ended. Stop polling. Session expiry is unconfirmed; tell the user and ask before creating a replacement session.');
+    process.exit(1);
   }
 
   const client = new PravaClient();
 
   console.log(`Waiting for card entry on session ${opts.sessionId}...`);
 
-  const repollHint =
-    `Re-run \`prava sessions poll --session-id ${opts.sessionId}\`. ` +
-    'Do not create another session automatically; this one may still be payable.';
+  const stopHint = 'Stop polling and tell the user. Do not create another session automatically.';
   const startTime = Date.now();
+  const deadline = Math.min(startTime + POLL_MAX_WAIT_MS, recoveryDeadline);
   let interval = POLL_INITIAL_INTERVAL_MS;
+  let retryAfterUntil = 0;
 
-  while (Date.now() - startTime < POLL_MAX_WAIT_MS) {
-    await sleep(Math.min(interval, POLL_MAX_WAIT_MS - (Date.now() - startTime)));
-    if (Date.now() - startTime >= POLL_MAX_WAIT_MS) break;
+  while (Date.now() < deadline) {
+    const requestWindow = Math.min(FINAL_CHECK_WINDOW_MS, config.requestTimeoutMs);
+    const latestStart = deadline - requestWindow;
+    if (Date.now() >= latestStart || retryAfterUntil > latestStart) break;
+    const nextStart = Math.max(Date.now() + interval, retryAfterUntil);
+    await waitUntil(Math.min(nextStart, latestStart));
+    if (Date.now() >= deadline) break;
+    if (Date.now() < retryAfterUntil) continue;
     process.stdout.write('.');
 
     let resultResponse;
@@ -218,7 +301,7 @@ export async function sessionsPollCommand(opts: {
         // Never outlive the polling deadline, but keep the configured per-request timeout.
         timeoutMs: Math.min(
           config.requestTimeoutMs,
-          Math.max(1, POLL_MAX_WAIT_MS - (Date.now() - startTime)),
+          Math.max(1, deadline - Date.now()),
         ),
       });
     } catch (error) {
@@ -231,41 +314,42 @@ export async function sessionsPollCommand(opts: {
       continue;
     }
 
-    if (resultResponse.status === 429) {
-      // A long Retry-After is honored; the sleep above still stops at the polling deadline.
+    if (resultResponse.status === 429 || resultResponse.status === 408 ||
+        (resultResponse.status >= 500 && resultResponse.status <= 599)) {
       const retryAfter = retryAfterMs(resultResponse.headers?.['retry-after'], Date.now());
-      interval = Math.max(retryAfter ?? 0, nextInterval(interval));
-      continue;
-    }
-
-    if (resultResponse.status === 408 || (resultResponse.status >= 500 && resultResponse.status <= 599)) {
+      if (retryAfter !== undefined) retryAfterUntil = Date.now() + retryAfter;
       interval = nextInterval(interval);
       continue;
     }
 
     if (resultResponse.status === 404) {
-      console.error('\n\nSession not found. Check the session ID.');
+      console.error(`\n\nSession not found. Check the session ID. ${stopHint}`);
       process.exit(1);
     }
     if (resultResponse.status === 401 || resultResponse.status === 403) {
-      console.error('\n\nNot authorized to poll this session. Check agent authorization.');
+      console.error(`\n\nNot authorized to poll this session. Check agent authorization. ${stopHint}`);
       process.exit(1);
     }
+    // Conservatively allow a 202 to remain pending; completion still requires HTTP 200.
+    if (resultResponse.status === 202) {
+      interval = nextInterval(interval);
+      continue;
+    }
     if (resultResponse.status !== 200) {
-      console.error(`\n\nSession polling failed (HTTP ${resultResponse.status}). ${repollHint}`);
+      console.error(`\n\nSession polling failed (HTTP ${resultResponse.status}). ${stopHint}`);
       process.exit(1);
     }
 
     const result: SessionResultResponse | null | undefined = resultResponse.data;
     if (result?.session_id != null && result.session_id !== opts.sessionId) {
-      console.error(`\n\nInvalid session result response. ${repollHint}`);
+      console.error(`\n\nInvalid session result response. ${stopHint}`);
       process.exit(1);
     }
 
     if (result?.status === 'completed' && isEncryptedPayload(result.encrypted_payload)) {
       const token = readCredentials(result.encrypted_payload, data.publicKey);
       if (!token) {
-        console.error(`\n\nCould not read the payment credentials. ${repollHint}`);
+        console.error(`\n\nCould not read the payment credentials. ${stopHint}`);
         process.exit(1);
       }
       console.log(`\n\nCard tokenized.\n`);
@@ -278,11 +362,22 @@ export async function sessionsPollCommand(opts: {
       console.error('\n\nTokenization failed.');
       process.exit(1);
     }
+    if (result?.status === 'expired') {
+      console.error('\n\nServer confirmed the session expired. Stop polling. Tell the user and ask before creating a replacement session.');
+      process.exit(1);
+    }
     // Anything else is not a result yet: a pending or unknown status, an empty or malformed body, or
     // 'completed' without a full encrypted payload. Keep polling until the deadline.
     interval = nextInterval(interval);
   }
 
-  console.error(`\n\nSession polling timed out. ${repollHint}`);
+  await waitUntil(deadline);
+  if (serverExpiry !== undefined && Date.now() >= serverExpiry) {
+    console.error('\n\nSession expiry has passed. Stop polling. Tell the user and ask before creating a replacement session.');
+  } else if (!trackingAvailable || serverExpiry === undefined || Date.now() >= recoveryDeadline) {
+    console.error('\n\nSession polling timed out. The polling recovery window has ended; session expiry is unconfirmed. Stop polling, tell the user, and ask before creating a replacement session.');
+  } else {
+    console.error(`\n\nSession polling timed out. The session may still be payable until ${pollRecord.serverExpiresAt}. Re-run \`prava sessions poll --session-id ${opts.sessionId}\` only before that expiry. Do not create another session automatically.`);
+  }
   process.exit(1);
 }

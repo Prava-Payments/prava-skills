@@ -46,6 +46,21 @@ export function isUsablePrivateKey(value: unknown): value is string {
   }
 }
 
+/** Validate the stored Ed25519 pair in the same DER formats used by generateKeyPair(). */
+export function isMatchingKeyPair(privateValue: unknown, publicValue: unknown): boolean {
+  if (typeof publicValue !== 'string' || !isUsablePrivateKey(privateValue)) return false;
+  try {
+    const privateKey = createPrivateKey({ key: Buffer.from(privateValue, 'base64'), format: 'der', type: 'pkcs8' });
+    const publicKey = createPublicKey({ key: Buffer.from(publicValue, 'base64'), format: 'der', type: 'spki' });
+    if (publicKey.asymmetricKeyType !== 'ed25519') return false;
+    const derived = createPublicKey(privateKey).export({ type: 'spki', format: 'der' });
+    const stored = publicKey.export({ type: 'spki', format: 'der' });
+    return Buffer.isBuffer(derived) && Buffer.isBuffer(stored) && derived.equals(stored);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Sign a request with the agent's Ed25519 private key.
  * Signs: timestamp (Unix seconds as string) + raw request body.

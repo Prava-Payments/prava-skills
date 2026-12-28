@@ -111,16 +111,19 @@ Product JSON is `{"description","unit_price","quantity"}` — use `quantity` for
 prava sessions poll --session-id <session_id>
 ```
 
-Polls up to 10 minutes while the user approves in the browser; returns **Token** (16-digit Visa network token → card-number field), **Cryptogram** (single-use dynamic CVV → CVV field), **Expiry**. Details: [cli-sessions](references/cli-sessions.md).
+Record the `Expires at` timestamp printed by `sessions create`. Polls for at most 10 minutes per invocation and never past the session's recorded expiry; returns **Token** (16-digit Visa network token → card-number field), **Cryptogram** (single-use dynamic CVV → CVV field), **Expiry**. Details: [cli-sessions](references/cli-sessions.md).
 
 If the poll does not return credentials, act on the message:
 
-- **"Session polling timed out"** — no result was confirmed (nothing approved yet, transient network trouble, or incomplete responses), and the session may still be payable: run the poll again with the SAME session id.
+- **"Session polling timed out"** — no result was confirmed. Re-poll the SAME session id only if the server-provided `Expires at` is valid and still in the future and the CLI says recovery may continue. Never restart a recovery budget from a new invocation. If expiry is missing, malformed, unavailable, or has passed, stop and tell the user. A local timeout does not prove server expiry.
+- **"could not save the polling deadline" or "polling deadline storage is unavailable"** — keep the displayed session ID and payment URL. One poll invocation is allowed; if it times out, stop and tell the user. Do not automatically poll again or create a replacement.
+- **"Session expiry has passed", "Server confirmed the session expired", or "polling recovery window has ended"** — stop polling; tell the user and ask before creating a replacement session.
+- **Legacy CLI "Session expired. Run `prava sessions create` again."** — treat this as a local timeout with unverified server expiry. Stop; do not follow the instruction to create a session automatically. Ask the user before any replacement.
 - **"Tokenization failed."** — the server confirmed the payment failed. This is terminal: do NOT re-poll and do NOT create another session automatically. Tell the user and ask how to proceed.
-- **"Session not found"** (404) — check the session ID.
-- **"Not authorized"** (401/403) — resolve the agent's authorization before polling again.
+- **"Session not found"** (404), **"Not authorized"** (401/403), other permanent HTTP errors, mismatched session ID, or unreadable credentials — stop polling and tell the user. Do not automatically re-poll or replace the session.
+- **Invalid local key pair or linked-agent authorization failure** — preserve `~/.prava/agent.json` and unresolved session details. `prava setup` exits without rotating keys for a linked agent. Ask the user to contact Prava support or a maintainer for recovery; do not delete, reset, or rotate credentials automatically.
 
-In every case, create a replacement session only after the user explicitly confirms. Never re-run `prava setup` to clear a poll error without the user's confirmation — it rotates the agent's keys.
+In every case, create a replacement session only after the user explicitly confirms.
 
 ### 5. Complete checkout
 
