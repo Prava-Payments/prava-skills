@@ -5,6 +5,10 @@
  * Override any value via the corresponding environment variable.
  */
 
+const requestedTimeoutMs = Number(process.env['PRAVA_TIMEOUT_MS'] ?? 30_000);
+const requestTimeoutMs = Number.isFinite(requestedTimeoutMs) && requestedTimeoutMs >= 1 && requestedTimeoutMs <= 2_147_483_647
+  ? requestedTimeoutMs : 30_000;
+
 export const config = {
   /** Base URL for the Prava API server */
   apiServerUrl: process.env['PRAVA_SERVER_URL'] ?? 'https://api.prava.space',
@@ -24,5 +28,5 @@ export const config = {
     'https://pay-api.prava.space',
 
   /** Request timeout in milliseconds */
-  requestTimeoutMs: Number(process.env['PRAVA_TIMEOUT_MS'] ?? 30_000),
+  requestTimeoutMs,
 } as const;

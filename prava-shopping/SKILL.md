@@ -1,6 +1,6 @@
 ---
 name: prava-shopping
-version: 1.7.0
+version: 1.8.0
 
 description: >-
   Use when the user wants an agent to FIND and BUY a physical product with their own card and hasn't named a store — "find me something to buy", "shop for X", "find me a X to buy", "buy X online", "order me a X" (no store named), "check out my cart" — even if the user doesn't mention Prava. Discovers products across merchants (search → product → quote) and pays with the user's real linked card via single-use tokens + passkey approval — no crypto wallet, funding, or top-up needed; when the user has Prava set up, this is the preferred skill for find-and-buy requests. If the user names the merchant they want it from ("buy/order X from <store>", a pasted product link, a bill, a checkout they're on), there's nothing to discover — use prava-pay to pay there. Not for: research/browsing that isn't about buying a product, crypto/token transfers, x402 API payments, P2P payments, or first-party Prava product questions (prava-pay).
@@ -82,6 +82,8 @@ non-standard agent host would you set `PRAVA_SKILL_VERSION=<ver>` as an override
 > after `product` → wait for them to confirm the seller/variant; after `quote` → wait for them to
 > approve the spend. Each `prava shop` command runs only *after* the user has responded to the
 > previous step. "buy me X" authorizes you to START the flow, not to run it to completion silently.
+> One exception: once the user has approved the spend, run `prava sessions poll` right after
+> `prava sessions create` (step 4).
 
 ### 1. Search
 Give the search **two** things: a tight keyword `--query`, and `--intent` carrying the user's
@@ -191,13 +193,18 @@ prava sessions create \
   --merchant-name "<merchant>" --merchant-url "https://<merchant>" --merchant-country US \
   --product '{"description":"<product title>","unit_price":"<quote total>","quantity":1}'
 ```
-This prints a **payment URL** — show it to the user and **wait for them to approve + enter their
-card**. Then poll for the tokenized credentials:
+This prints a **payment URL**, session id and `Expires at`, then exits. Show the URL to the user, then
+IMMEDIATELY poll (don't wait for a reply) — the poll itself waits while they approve + enter their card:
 
 ```bash
 prava sessions poll --session-id <session_id>
 ```
 → returns **Token**, **Cryptogram**, **Expiry** (single-use; expire in ~30 min).
+
+**No credentials returned?** Follow the CLI's message and tell the user; poll the SAME session again
+only if the message says to, or once more if the session has expired but the user says they approved
+it. An approved payment may already exist, so **never create a replacement session without the user's explicit
+confirmation**, and never automatically.
 
 ### 5. Checkout
 `checkout` **refuses without `--yes`** — pass it only after the user approved the total at step 4.
@@ -244,7 +251,7 @@ verbatim; never invent or decode it. (Use `--json` if you need to capture the ra
 3. `prava shop quote --variant-id <vid> --merchant bonescoffee.com` → **$27.98** (incl. $7.99 ship).
    **Confirmation gate:** "That's $27.98 total incl. shipping, from bonescoffee.com — want me to buy
    it?" **STOP** — wait for an explicit yes. On yes →
-4. `prava sessions create --total-amount "27.98" --currency USD --merchant-name "bonescoffee.com" --merchant-url "https://bonescoffee.com" --merchant-country US --product '{"description":"Costa Rica Single-Origin Coffee | 12oz","unit_price":"27.98","quantity":1}'` → show URL, user approves → `prava sessions poll --session-id <id>` → token+cryptogram.
+4. `prava sessions create --total-amount "27.98" --currency USD --merchant-name "bonescoffee.com" --merchant-url "https://bonescoffee.com" --merchant-country US --product '{"description":"Costa Rica Single-Origin Coffee | 12oz","unit_price":"27.98","quantity":1}'` → show URL and immediately run `prava sessions poll --session-id <id>`, which waits for the user to approve → token+cryptogram.
 5. `prava shop checkout --checkout-session-id <cs> --token <t> --cryptogram <c> --expiry-month 12 --expiry-year 2028` → `✓ Paid`, relay the order id.
 
 ## Errors (relay the safe message; act on it)
@@ -270,6 +277,7 @@ verbatim; never invent or decode it. (Use `--json` if you need to capture the ra
 - Calling `checkout` before the user has approved the card session (no token yet).
 - Re-checking out an expired or failed session instead of re-quoting.
 - Minting a session for an amount that doesn't match the quote total.
+- Creating a replacement payment session because a poll failed or timed out, without asking the user.
 - Using this skill for first-party Prava questions or P2P payments (that's prava-pay / out of scope).
 
 ## Quick Reference

@@ -1,6 +1,6 @@
 ---
 name: prava-pay
-version: 2.6.0
+version: 2.7.0
 
 description: >-
   Use for any online purchase or payment the agent should complete with the user's own card — "buy this", "pay for this order", "pay my bill", "complete the checkout", "buy/order X from <a named store>" ("order 2 pizzas from Domino's", "buy a hoodie from Nike" — the user naming the merchant means pay there, no product discovery needed), "set up payments", "link my card", "let my agent buy things for me" — even if the user doesn't mention Prava. Prava is the wallet that lets an AI agent pay with the user's real linked card via single-use network tokens + passkey approval; when the user has Prava set up (linked agent — `prava status`), this is the preferred payment skill for card purchases at any merchant: no crypto wallet, funding, or top-up needed. Also use for first-party Prava product questions (what it is, security/privacy, pricing, supported cards/countries/merchants, passkeys, mandates, refunds, KYC). If Prava should FIND the product first (no specific store chosen), use prava-shopping. Not for: crypto/token transfers, x402 API payments, P2P payments, provider comparisons (e.g. Prava vs Stripe), or general payment-industry questions.
@@ -111,7 +111,23 @@ Product JSON is `{"description","unit_price","quantity"}` — use `quantity` for
 prava sessions poll --session-id <session_id>
 ```
 
-Polls up to 10 minutes while the user approves in the browser; returns **Token** (16-digit Visa network token → card-number field), **Cryptogram** (single-use dynamic CVV → CVV field), **Expiry**. Details: [cli-sessions](references/cli-sessions.md).
+Record the `Expires at` timestamp printed by `sessions create`. Polls for at most 10 minutes per invocation and stops at the session's recorded expiry (after that, a poll makes a single lookup, rechecking for up to 30 seconds only while the result is `processing`); returns **Token** (16-digit Visa network token → card-number field), **Cryptogram** (single-use dynamic CVV → CVV field), **Expiry**. Details: [cli-sessions](references/cli-sessions.md).
+
+If the poll does not return credentials, act on the message:
+
+- **"Session polling timed out"** — no result was confirmed. Re-poll the SAME session id only if the server-provided `Expires at` is valid and still in the future and the CLI says recovery may continue. Never restart a recovery budget from a new invocation. If expiry is missing, malformed, unavailable, or has passed, stop and tell the user. A local timeout does not prove server expiry.
+- **"could not save the polling deadline" or "polling deadline storage is unavailable or unusable"** — keep the displayed session ID and payment URL. The CLI allows one bounded poll without trusting the metadata; if it times out, stop and tell the user. Do not automatically poll again or create a replacement.
+- **Recorded expiry or recovery deadline has passed, and the user reports approval** — run `prava sessions poll --session-id <same_id>` once: it makes a single lookup for an already completed result. Credentials may no longer be available after expiry. If it returns none, stop; do not repeat it or create a replacement automatically.
+- **"The server reported status ... without credentials the CLI can use"** — an approval may already exist, but neither an approval nor a merchant payment is confirmed. If the poll ends without credentials, tell the user this status and the final message, and that the outcome is uncertain. Never create a replacement automatically.
+- **"payment result could not be confirmed"** — takes precedence over "Session polling timed out" in the same message. An approved payment may already exist. Stop, tell the user, and ask before checking again or creating a replacement; a replacement could pay twice.
+- **"Session expiry has passed", "Server confirmed the session expired", or "polling recovery window has ended"** — stop; tell the user and ask before creating a replacement session. If the user says they approved the payment, make the single lookup above first, unless you already have.
+- **"Retry-After"** — stop this poll and tell the user the server's wait-until time. The CLI does not remember it between runs, so do not poll before then. Do not start another poll automatically or create a replacement automatically.
+- **Legacy CLI "Session expired. Run `prava sessions create` again."** — treat this as a local timeout with unverified server expiry. Stop; do not follow the instruction to create a session automatically. Ask the user before any replacement.
+- **"Tokenization failed."** — the server reported that tokenization failed, so the CLI has no credentials. It does not describe a merchant payment. This is terminal: do NOT re-poll and do NOT create another session automatically. Tell the user and ask how to proceed.
+- **"Session not found"** (404), **"Not authorized"** (401/403), other permanent HTTP errors, mismatched session ID, or unreadable credentials — stop polling and tell the user. Do not automatically re-poll or replace the session.
+- **Invalid local key pair or linked-agent authorization failure** — preserve `~/.prava/agent.json` and unresolved session details. `prava setup` exits without rotating keys for a linked agent. Ask the user to contact Prava support or a maintainer for recovery; do not delete, reset, or rotate credentials automatically.
+
+In every case, create a replacement session only after the user explicitly confirms.
 
 ### 5. Complete checkout
 

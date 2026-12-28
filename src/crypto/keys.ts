@@ -33,6 +33,23 @@ export function generateKeyPair(): KeyPair {
 }
 
 /**
+ * Check that the stored values are a matching Ed25519 pair in the DER formats used by generateKeyPair().
+ * Never throws, so key material and raw crypto errors cannot leak through an exception.
+ */
+export function isMatchingKeyPair(privateValue: unknown, publicValue: unknown): boolean {
+  if (typeof privateValue !== 'string' || typeof publicValue !== 'string') return false;
+  try {
+    const privateKey = createPrivateKey({ key: Buffer.from(privateValue, 'base64'), format: 'der', type: 'pkcs8' });
+    const publicKey = createPublicKey({ key: Buffer.from(publicValue, 'base64'), format: 'der', type: 'spki' });
+    if (privateKey.asymmetricKeyType !== 'ed25519' || publicKey.asymmetricKeyType !== 'ed25519') return false;
+    const derived = createPublicKey(privateKey).export({ type: 'spki', format: 'der' });
+    return derived.equals(publicKey.export({ type: 'spki', format: 'der' }));
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Sign a request with the agent's Ed25519 private key.
  * Signs: timestamp (Unix seconds as string) + raw request body.
  * Returns base64-encoded signature.

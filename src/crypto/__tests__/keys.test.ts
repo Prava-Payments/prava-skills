@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { generateKeyPair, signRequest, verifySignature } from '../keys';
+import { generateKeyPairSync } from 'node:crypto';
+import { generateKeyPair, isMatchingKeyPair, signRequest, verifySignature } from '../keys';
 
 describe('generateKeyPair', () => {
   it('returns base64 encoded public and private keys', () => {
@@ -15,6 +16,33 @@ describe('generateKeyPair', () => {
     const b = generateKeyPair();
     expect(a.publicKey).not.toBe(b.publicKey);
     expect(a.privateKey).not.toBe(b.privateKey);
+  });
+});
+
+describe('isMatchingKeyPair', () => {
+  const keys = generateKeyPair();
+  const encode = (type: 'ed448' | 'x25519') => {
+    const pair = generateKeyPairSync(type as 'ed448');
+    return [
+      pair.privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64'),
+      pair.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+    ];
+  };
+
+  it('accepts a generated pair', () => {
+    expect(isMatchingKeyPair(keys.privateKey, keys.publicKey)).toBe(true);
+  });
+
+  it.each([
+    ['a different public key', keys.privateKey, generateKeyPair().publicKey],
+    ['swapped keys', keys.publicKey, keys.privateKey],
+    ['a matching pair of another signing type', ...encode('ed448')],
+    ['a matching pair that cannot sign', ...encode('x25519')],
+    ['a missing private key', undefined, keys.publicKey],
+    ['a missing public key', keys.privateKey, undefined],
+    ['malformed data', 'not-a-key', 'not-a-key'],
+  ])('rejects %s without throwing', (_name, privateKey, publicKey) => {
+    expect(isMatchingKeyPair(privateKey, publicKey)).toBe(false);
   });
 });
 
