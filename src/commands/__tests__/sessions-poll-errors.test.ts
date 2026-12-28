@@ -5,11 +5,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { generateKeyPair } from '../../crypto/keys.js';
 
-const mock = vi.hoisted(() => ({ responses: [] as Array<unknown>, requests: 0, decrypts: 0, decryptError: false }));
+const mock = vi.hoisted(() => ({ responses: [] as Array<unknown>, requests: 0, options: [] as Array<{ method?: string; path?: string; timeoutMs?: number }>, decrypts: 0, decryptError: false }));
 vi.mock('../../http/client.js', () => ({
   PravaClient: class {
-    async request() {
+    async request(options: { method?: string; path?: string; timeoutMs?: number }) {
       mock.requests++;
+      mock.options.push(options);
       const next = mock.responses.shift();
       if (next instanceof Error) throw next;
       return next;
@@ -53,6 +54,7 @@ describe('sessionsPollCommand HTTP errors', () => {
     vi.useFakeTimers();
     mock.responses = [];
     mock.requests = 0;
+    mock.options = [];
     mock.decrypts = 0;
     mock.decryptError = false;
     logs = [];
@@ -225,16 +227,74 @@ describe('sessionsPollCommand HTTP errors', () => {
     expect(errors.join(' ')).toContain('signing key pair');
   });
 
-  it('stops at the recorded server expiry and does not reset the budget on a second invocation', async () => {
+  it('makes only one bounded lookup after recorded expiry, then stops on pending', async () => {
     const expiresAt = new Date(Date.now() + 5_000).toISOString();
     seedRecord({ deadline: expiresAt, serverExpiresAt: expiresAt });
     mock.responses = [result(200, { status: 'pending' })];
     await run(5_000);
     const count = mock.requests;
     expect(errors.join(' ')).toContain('Session expiry has passed');
+    mock.responses = [result(200, { status: 'pending' }), completed];
     const { sessionsPollCommand } = await import('../sessions.js');
     await expect(sessionsPollCommand({ sessionId: 'ses_test' })).rejects.toThrow('EXIT_1');
-    expect(mock.requests).toBe(count);
+    expect(mock.requests).toBe(count + 1);
+    expect(mock.options.at(-1)?.timeoutMs).toBe(30_000);
+    expect(errors.join(' ')).toContain('Stop polling');
+  });
+
+  it('recovers an already completed result with one request after the saved deadline', async () => {
+    const expiresAt = new Date(Date.now() - 1_000).toISOString();
+    seedRecord({ deadline: expiresAt, serverExpiresAt: expiresAt });
+    mock.responses = [completed, result(200, { status: 'pending' })];
+    const { sessionsPollCommand } = await import('../sessions.js');
+    await sessionsPollCommand({ sessionId: 'ses_test' });
+    expect(mock.requests).toBe(1);
+    expect(mock.options[0].timeoutMs).toBe(30_000);
+    expect(mock.options[0]).toMatchObject({ method: 'GET', path: '/v1/sessions/agent/ses_test/payment-result' });
+    expect(logs.join(' ')).toContain('synthetic-token');
+  });
+
+  it('does not retry after a past-deadline lookup receives Retry-After', async () => {
+    seedRecord({ deadline: new Date(Date.now() - 1_000).toISOString() });
+    mock.responses = [result(429, {}, { 'retry-after': '60' }), completed];
+    const { sessionsPollCommand } = await import('../sessions.js');
+    await expect(sessionsPollCommand({ sessionId: 'ses_test' })).rejects.toThrow('EXIT_1');
+    expect(mock.requests).toBe(1);
+    expect(errors.join(' ')).toContain('Do not retry before');
+    expect(logs.join(' ')).not.toContain('Card tokenized');
+  });
+
+  it.each([
+    ['failed', result(200, { status: 'failed' }), 'Tokenization failed'],
+    ['expired', result(200, { status: 'expired' }), 'Server confirmed the session expired'],
+    ['HTTP 401', result(401, {}), 'Not authorized'],
+    ['HTTP 404', result(404, {}), 'Session not found'],
+    ['HTTP 410', result(410, {}), 'HTTP 410'],
+    ['another session', result(200, { ...(completed.data as object), session_id: 'other' }), 'Invalid session result'],
+    ['HTTP 503', result(503, {}), 'could not be confirmed'],
+    ['empty body', result(200, {}), 'could not be confirmed'],
+    ['completed without a payload', result(200, { status: 'completed' }), 'could not be confirmed'],
+    ['HTTP 202', result(202, {}), 'Session expiry has passed'],
+  ])('reports the real outcome of a past-deadline lookup (%s) after one request', async (_name, response, message) => {
+    const expiresAt = new Date(Date.now() - 1_000).toISOString();
+    seedRecord({ deadline: expiresAt, serverExpiresAt: expiresAt });
+    mock.responses = [response, completed];
+    const { sessionsPollCommand } = await import('../sessions.js');
+    await expect(sessionsPollCommand({ sessionId: 'ses_test' })).rejects.toThrow('EXIT_1');
+    expect(mock.requests).toBe(1);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toContain(message);
+    expect(logs.join(' ')).not.toContain('Card tokenized');
+  });
+
+  it.each([1, 3_999, 4_000])('still checks once when only %i ms remain before the deadline', async (remaining) => {
+    const expiresAt = new Date(Date.now() + remaining).toISOString();
+    seedRecord({ deadline: expiresAt, serverExpiresAt: expiresAt });
+    mock.responses = [completed];
+    const { sessionsPollCommand } = await import('../sessions.js');
+    await sessionsPollCommand({ sessionId: 'ses_test' });
+    expect(mock.requests).toBe(1);
+    expect(logs.join(' ')).toContain('synthetic-token');
   });
 
   it('permits recovery after the local timeout only before the server expiry', async () => {
@@ -251,14 +311,15 @@ describe('sessionsPollCommand HTTP errors', () => {
     expect(logs.join(' ')).toContain('Card tokenized');
   });
 
-  it('ends unknown-expiry recovery after one finite window across invocations', async () => {
+  it('ends unknown-expiry recovery after one bounded lookup on a later invocation', async () => {
     mock.responses = Array.from({ length: 100 }, () => result(200, { status: 'pending' }));
     await run(600_000);
     const count = mock.requests;
     expect(errors.join(' ')).toContain('expiry is unconfirmed');
+    mock.responses = [result(200, { status: 'pending' }), completed];
     const { sessionsPollCommand } = await import('../sessions.js');
     await expect(sessionsPollCommand({ sessionId: 'ses_test' })).rejects.toThrow('EXIT_1');
-    expect(mock.requests).toBe(count);
+    expect(mock.requests).toBe(count + 1);
   });
 
   it('sanitizes failed metadata writes during polling and stops recovery guidance', async () => {
@@ -340,12 +401,51 @@ describe('sessionsPollCommand HTTP errors', () => {
     }
   });
 
-  it('stops without a request when the stored expiry record is malformed', async () => {
-    seedRecord({ deadline: 'not-a-date', serverExpiresAt: 'also-bad' });
+  it.each([
+    ['both dates', 'not-a-date', 'also-bad'],
+    ['only the deadline', 'not-a-date', '2020-01-01T00:00:00Z'],
+    ['only the server expiry', '2020-01-01T00:00:00Z', 'also-bad'],
+  ])('uses finite fallback polling when %s are malformed', async (_name, deadline, serverExpiresAt) => {
+    seedRecord({ deadline, serverExpiresAt });
+    mock.responses = [completed];
     const { sessionsPollCommand } = await import('../sessions.js');
-    await expect(sessionsPollCommand({ sessionId: 'ses_test' })).rejects.toThrow('EXIT_1');
-    expect(mock.requests).toBe(0);
-    expect(errors.join(' ')).toContain('local polling record is unusable');
+    const poll = sessionsPollCommand({ sessionId: 'ses_test' });
+    await vi.advanceTimersByTimeAsync(3_000);
+    await poll;
+    expect(mock.requests).toBe(1);
+    expect(errors.join(' ')).toContain('storage is unavailable or unusable');
+    expect(logs.join(' ')).toContain('synthetic-token');
+  });
+
+  it('uses finite fallback polling for corrupt JSON or an unreadable metadata file', async () => {
+    seedRecord({ deadline: new Date(Date.now() + 900_000).toISOString() });
+    writeFileSync(recordPath(), '{corrupt');
+    mock.responses = [completed];
+    const { sessionsPollCommand } = await import('../sessions.js');
+    const first = sessionsPollCommand({ sessionId: 'ses_test' });
+    await vi.advanceTimersByTimeAsync(3_000);
+    await first;
+    expect(errors.join(' ')).toContain('storage is unavailable or unusable');
+
+    chmodSync(recordPath(), 0o000);
+    mock.responses = [completed];
+    const second = sessionsPollCommand({ sessionId: 'ses_test' });
+    await vi.advanceTimersByTimeAsync(3_000);
+    await second;
+    chmodSync(recordPath(), 0o777);
+    mock.responses = [completed];
+    const third = sessionsPollCommand({ sessionId: 'ses_test' });
+    await vi.advanceTimersByTimeAsync(3_000);
+    await third;
+    expect(mock.requests).toBe(3);
+  });
+
+  it('does not extend fallback recovery from malformed metadata', async () => {
+    seedRecord({ deadline: 'not-a-date', serverExpiresAt: 'also-bad' });
+    mock.responses = Array.from({ length: 100 }, () => result(200, { status: 'pending' }));
+    await run(600_000);
+    expect(errors.join(' ')).toContain('Stop polling');
+    expect(errors.join(' ')).not.toContain('Re-run');
   });
 
   it('stops immediately on a server expired status', async () => {
@@ -442,11 +542,21 @@ describe('sessionsPollCommand HTTP errors', () => {
     expect(mock.requests).toBe(2);
   });
 
-  it('does not extend the deadline for a long Retry-After', async () => {
+  it('exits promptly when Retry-After exceeds the remaining budget', async () => {
     mock.responses = [result(429, {}, { 'retry-after': '3600' }), completed];
-    await run(600_000);
+    const { sessionsPollCommand } = await import('../sessions.js');
+    let settled = false;
+    const outcome = expect(sessionsPollCommand({ sessionId: 'ses_test' })).rejects.toThrow('EXIT_1')
+      .then(() => { settled = true; });
+    await vi.advanceTimersByTimeAsync(3_000);
+    const settledAtFirstResponse = settled;
+    if (!settled) await vi.advanceTimersByTimeAsync(600_000);
+    await outcome;
+    expect(settledAtFirstResponse).toBe(true);
     expect(mock.requests).toBe(1);
-    expect(errors.join(' ')).toMatch(/timed out/i);
+    expect(errors.join(' ')).toContain('Retry-After');
+    expect(errors.join(' ')).toContain('Do not retry before');
+    expect(errors.join(' ')).not.toContain('Re-run');
   });
 
   it('reports a local polling deadline without claiming confirmed expiry', async () => {

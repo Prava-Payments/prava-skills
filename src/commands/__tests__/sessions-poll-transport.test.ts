@@ -98,6 +98,11 @@ describe('sessionsPollCommand over real HTTP and decryption', () => {
     }));
   }
 
+  async function saveRecord(record: { deadline: string; serverExpiresAt?: string }) {
+    const { SessionPollStore } = await import('../../storage/session-poll-store.js');
+    new SessionPollStore().createOrLoad('agent_test', 'ses_test', record);
+  }
+
   /** Runs the command; returns its error message (undefined on success) and faked elapsed ms. */
   async function poll(...sequence: Handler[]) {
     handlers = sequence;
@@ -352,12 +357,218 @@ describe('sessionsPollCommand over real HTTP and decryption', () => {
     expect(r.text).toContain('4000SYNTHETIC0001');
   });
 
-  it('stops at the deadline when Retry-After is longer', async () => {
+  it('exits promptly when a real Retry-After exceeds the polling budget', async () => {
     const r = await poll(send(429, {}, { 'retry-after': '3600' }), completed());
     expect(r.error).toBe('EXIT_1');
     expect(r.at).toHaveLength(1);
-    expect(r.elapsed).toBeLessThan(605_000);
+    expect(r.elapsed).toBeLessThan(10_000);
+    expect(r.text).toContain('Do not retry before');
+    expect(r.text).toContain('Do not automatically poll again or create a replacement session');
+  });
+
+  it.each([
+    ['delta-seconds on 429', 429, () => '700', 'Rate limited (HTTP 429'],
+    ['an HTTP-date on 503', 503, () => new Date(Date.now() + 700_000).toUTCString(), 'Service temporarily unavailable (HTTP 503'],
+  ])('reports the exact wait for %s and defers a later check to the user', async (_name, status, header, reason) => {
+    const serverExpiresAt = new Date(Date.now() + 900_000).toISOString();
+    await saveRecord({ deadline: serverExpiresAt, serverExpiresAt });
+    let sentAt = 0;
+    const r = await poll((res) => {
+      sentAt = Date.now();
+      send(status, {}, { 'retry-after': header() })(res);
+    }, completed());
+    expect(r.at).toHaveLength(1);
+    expect(r.elapsed).toBeLessThan(10_000);
+    expect(r.text).toContain(reason);
+    const waitUntil = Date.parse(r.text.match(/Do not retry before (\S+)\. /)![1]);
+    expect(Math.abs(waitUntil - (sentAt + 700_000))).toBeLessThanOrEqual(1_000); // HTTP dates have 1s resolution
+    expect(r.text).toContain(`may still be payable until ${serverExpiresAt}; ask the user`);
+  });
+
+  it('does not suggest a later check when Retry-After outlasts the session', async () => {
+    const serverExpiresAt = new Date(Date.now() + 300_000).toISOString();
+    await saveRecord({ deadline: serverExpiresAt, serverExpiresAt });
+    const r = await poll(send(503, {}, { 'retry-after': '700' }));
+    expect(r.text).toContain('Do not retry before');
+    expect(r.text).not.toContain('may still be payable');
+  });
+
+  describe.each([['known', true], ['unknown', false]])('with %s server expiry', (_expiry, known) => {
+    /** Starts a poll 20s before the deadline: requests go out at about 3s, 7.5s, 14.3s and 16s. */
+    async function pollToDeadline(...sequence: Handler[]) {
+      const deadline = new Date(Date.now() + 20_000).toISOString();
+      await saveRecord({ deadline, ...(known ? { serverExpiresAt: deadline } : {}) });
+      const r = await poll(...sequence);
+      expect(r.error).toBe('EXIT_1');
+      expect(r.elapsed).toBeLessThan(25_000);
+      return r;
+    }
+    const pending = session('pending');
+    const late: Handler = (res) => { setTimeout(() => completed()(res), 5_000); };
+
+    it.each<[string, Handler[], string?]>([
+      ['completed responses without credentials', [session('completed')]],
+      ['repeated HTTP 503 responses', [send(503, {})]],
+      ['repeated request timeouts', [hang], '1000'],
+      ['a pending response, then a timed-out request', [pending, hang]],
+      ['pending responses, then a completed response after the final timeout', [pending, pending, pending, late]],
+      ['completed without credentials, then pending', [session('completed'), pending]],
+      ['completed with a partial payload, then HTTP 503', [session('completed', { encrypted_payload: { iv: 'x' } }), send(503, {})]],
+      ['awaiting_result, then pending', [session('awaiting_result'), pending]],
+      ['an unrecognised status', [session('something_new')]],
+    ])('does not report expiry or failure after %s', async (_name, handlers, timeout) => {
+      vi.stubEnv('PRAVA_TIMEOUT_MS', timeout);
+      const r = await pollToDeadline(...handlers);
+      expect(r.at.length).toBeGreaterThanOrEqual(2);
+      expect(r.text).toContain('an approved payment may already exist');
+      expect(r.text.split('The server reported status').length - 1).toBeLessThanOrEqual(1);
+      expect(r.text).not.toContain('was approved');
+      expect(r.text).not.toMatch(/expiry has passed|session expired|Tokenization failed|Re-run|Card tokenized/);
+    });
+
+    it.each(['pending', 'processing'])('keeps the ordinary timeout for a session that stays %s', async (status) => {
+      const r = await pollToDeadline(session(status));
+      expect(r.text).toContain(known ? 'Session expiry has passed' : 'session expiry is unconfirmed');
+      expect(r.text).not.toMatch(/approv/);
+    });
+
+    it.each([
+      ['completed', 'failed', 'Tokenization failed.'],
+      ['completed', 'expired', 'Server confirmed the session expired'],
+      ['awaiting_result', 'failed', 'Tokenization failed.'],
+      ['awaiting_result', 'expired', 'Server confirmed the session expired'],
+    ])('reports both statuses when %s is followed by %s', async (first, second, message) => {
+      const r = await pollToDeadline(session(first), session('pending'), session(second));
+      expect(r.at).toHaveLength(3);
+      expect(r.text).toContain(message);
+      const final = r.text.slice(r.text.indexOf(message));
+      expect(final).toContain(`earlier reported status '${first}'`);
+      expect(final).toContain('outcome is uncertain');
+      expect(r.text).not.toContain('was approved');
+    });
+
+    it.each([['failed', 'Tokenization failed.'], ['expired', 'Server confirmed the session expired']])(
+      'reports %s without an uncertainty note when nothing contradicts it', async (status, message) => {
+        const r = await pollToDeadline(session('pending'), session(status));
+        expect(r.text).toContain(message);
+        expect(r.text).not.toMatch(/uncertain|earlier reported/);
+      });
+  });
+
+  it.each([['awaiting_result', 'completed'], ['completed', 'awaiting_result']])(
+    'keeps the completed status when %s is followed by %s and then failed', async (first, second) => {
+      const r = await poll(session(first), session(second), session('failed'));
+      expect(r.at).toHaveLength(3);
+      expect(r.text).toMatch(/Tokenization failed\..*earlier reported status 'completed'/);
+    });
+
+  it('does not treat awaiting_result as approval, even with an encrypted payload', async () => {
+    const payload = { encrypted_payload: encrypt(JSON.stringify(SYNTHETIC)) };
+    const r = await poll(session('awaiting_result', payload), completed());
+    expect(r.error).toBeUndefined();
+    expect(r.at).toHaveLength(2);
+    expect(r.text).toContain("reported status 'awaiting_result'");
+    expect(r.text).toContain('does not confirm an approval or a merchant payment');
+    expect(r.text).not.toMatch(/was approved|not available yet/);
+  });
+
+  it.each(['completed', 'awaiting_result', 'pending', 'failed'])(
+    'rejects an HTTP 202 %s response for a different session', async (status) => {
+      const r = await poll(send(202, { session_id: 'ses_other', status }), completed());
+      expect(r.error).toBe('EXIT_1');
+      expect(r.at).toHaveLength(1);
+      expect(r.text).toContain('Invalid session result response');
+      expect(r.text).not.toMatch(/reported status|approval|Card tokenized/);
+    });
+
+  it.each([
+    ['no session_id', { status: 'pending' }],
+    ['a null session_id', { session_id: null, status: 'pending' }],
+    ['the matching session_id', { session_id: 'ses_test', status: 'pending' }],
+    ['an empty body', ''],
+  ])('keeps polling after an HTTP 202 with %s', async (_name, body) => {
+    const r = await poll(send(202, body), completed());
+    expect(r.error).toBeUndefined();
+    expect(r.at).toHaveLength(2);
+    expect(r.text).toContain('4000SYNTHETIC0001');
+  });
+
+  it('requires HTTP 200 before accepting completed credentials', async () => {
+    const payload = { encrypted_payload: encrypt(JSON.stringify(SYNTHETIC)) };
+    const r = await poll(send(202, { session_id: 'ses_test', status: 'completed', ...payload }), session('failed'));
+    expect(r.at).toHaveLength(2);
+    expect(r.text).toContain('Tokenization failed.');
+    expect(r.text).not.toMatch(/Card tokenized|4000/);
+  });
+
+  it('still prints credentials that arrive after a completed response without them', async () => {
+    const r = await poll(session('completed'), completed());
+    expect(r.error).toBeUndefined();
+    expect(r.at).toHaveLength(2);
+    expect(r.text).toContain('4000SYNTHETIC0001');
+  });
+
+  it('keeps an earlier completed status visible when a long Retry-After ends the poll', async () => {
+    const r = await poll(session('completed'), send(429, {}, { 'retry-after': '3600' }));
+    expect(r.at).toHaveLength(2);
+    expect(r.text).toContain("reported status 'completed'");
+    expect(r.text).toContain('Do not retry before');
+  });
+
+  it('still allows re-polling the same session after a local timeout before server expiry', async () => {
+    const serverExpiresAt = new Date(Date.now() + 900_000).toISOString();
+    await saveRecord({ deadline: serverExpiresAt, serverExpiresAt });
+    const r = await poll(session('completed'), send(503, {}));
+    expect(r.text).toContain("reported status 'completed'");
+    expect(r.text).toContain('Re-run `prava sessions poll --session-id ses_test` only before that expiry');
+  });
+
+  it('waits up to the configured request timeout for a slow post-deadline result', async () => {
+    await saveRecord({ deadline: new Date(Date.now() - 1_000).toISOString() });
+    const r = await poll((res) => { setTimeout(() => completed()(res), 10_000); });
+    expect(r.error).toBeUndefined();
+    expect(r.at).toHaveLength(1);
+    expect(r.text).toContain('4000SYNTHETIC0001');
+  });
+
+  it('never presents an unreadable completed payment as an expired session', async () => {
+    const past = new Date(Date.now() - 1_000).toISOString();
+    await saveRecord({ deadline: past, serverExpiresAt: past });
+    const payload = { ...encrypt(JSON.stringify(SYNTHETIC)), auth_tag: randomBytes(16).toString('base64') };
+    const r = await poll(session('completed', { encrypted_payload: payload }), completed());
+    expect(r.error).toBe('EXIT_1');
+    expect(r.at).toHaveLength(1);
+    expect(r.text).toContain('Could not read the payment credentials');
+    expect(r.text).not.toMatch(/expiry has passed|4000/);
+  });
+
+  it('retrieves credentials over real HTTP when the saved record is corrupt', async () => {
+    await saveRecord({ deadline: 'not-a-date' });
+    const r = await poll(session('pending'), completed());
+    expect(r.error).toBeUndefined();
+    expect(r.at).toHaveLength(2);
+    expect(r.text).toContain('storage is unavailable or unusable');
+    expect(r.text).toContain('4000SYNTHETIC0001');
+  });
+
+  it('retrieves synthetic completed credentials in one real request after the saved deadline', async () => {
+    await saveRecord({ deadline: new Date(Date.now() - 1_000).toISOString() });
+    const r = await poll(completed());
+    expect(r.error).toBeUndefined();
+    expect(r.at).toHaveLength(1);
+    expect(r.elapsed).toBeLessThan(4_000);
+    expect(r.text).toContain('4000SYNTHETIC0001');
+  });
+
+  it('bounds a hung post-deadline lookup by the configured request timeout', async () => {
+    vi.stubEnv('PRAVA_TIMEOUT_MS', '1000');
+    await saveRecord({ deadline: new Date(Date.now() - 1_000).toISOString() });
+    const r = await poll(hang);
+    expect(r.error).toBe('EXIT_1');
+    expect(r.at).toHaveLength(1);
+    expect(r.elapsed).toBeGreaterThanOrEqual(1_000);
+    expect(r.elapsed).toBeLessThan(3_000);
+    expect(r.text).toContain('could not be confirmed');
     expect(r.text).toContain('Stop polling');
-    expect(r.text).toContain('ask before creating a replacement');
   });
 });
