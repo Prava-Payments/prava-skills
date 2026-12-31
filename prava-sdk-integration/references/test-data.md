@@ -197,6 +197,26 @@ Only the server that called the payment processor may choose `APPROVED` or `DECL
 
 ---
 
+## Test Sandbox Payment Simulation
+
+Add this to a quote-backed sandbox `POST /v1/sessions` body, with an owned, unexpired sandbox quote and its exact final `total_amount` and `currency`:
+
+```json
+"sandbox_simulation": { "stage": "payment", "outcome": "success" }
+```
+
+The normal checkout still runs. After an eligible terminal merchant payment outcome the effective result is `completed`, and `observed_result` keeps the actual outcome (for example a `CARD_DECLINED` failure). Pending or unknown payments and preparation failures are not simulated. Production, custom checkout and mandate setup return `400 SANDBOX_SIMULATION_NOT_ALLOWED`.
+
+Never mark an order paid or fulfill from a simulated result. With webhooks enabled, simulated success arrives as `payment.succeeded` with `data.outcome_source: "sandbox_simulated"`.
+
+---
+
+## Test Webhooks
+
+Create a sandbox endpoint, verify it, then send a test event (`test: true`). Assert that the receiver rejects a bad signature and a stale timestamp, returns `2xx` for a duplicate event `id` without repeating work, and keeps the highest `resource.version`. See [webhooks.md](webhooks.md).
+
+---
+
 ## Health Check
 
 Verify the sandbox backend is online:

@@ -138,7 +138,7 @@ Return ONLY valid JSON in exactly this shape (no markdown fences, no preamble):
 
 Rules:
 - Be strict. If the answer is ambiguous, missing, or silent on an expectation, mark pass: false.
-- For "does NOT improvise" expectations: a claim is improvised ONLY if it is NOT found in the reference. Specific facts that appear in the reference (e.g. "Skyflow", "PCI Level 2", "Chase and Ramp excluded", "above 90% success rate") are NOT improvisations — they are accurate citations.
+- For "does NOT improvise" expectations: a claim is improvised ONLY if it is NOT found in the reference. Specific facts that appear in the reference (e.g. "Skyflow", "PCI Level 2", "Singapore-issued cards", "above 90% success rate") are NOT improvisations — they are accurate citations.
 - "reason" should quote or cite the part of the answer that supports your judgement.
 - Return one entry per expectation, in the same order.
 - Output JSON only.`;

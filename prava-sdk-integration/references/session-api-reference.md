@@ -438,7 +438,9 @@ The custom-mode column below describes checkout sessions, not authorize-only `ma
 | `processing` | Transaction exists but credentials are not ready; continue polling | Merchant checkout is nonterminal; continue polling with credentials suppressed |
 | `awaiting_result` | Complete line-item credentials are actionable. Charge once, then report `APPROVED` or `DECLINED` | Not exposed while Core owns quote checkout |
 | `completed` | Processor outcome was already confirmed; may be observed on a retry after `report-status` | Merchant checkout succeeded; a transaction summary may still have raw status `awaiting_result` |
-| `failed` | Terminal; inspect top-level `error` first, then transaction errors | Terminal; inspect top-level `error` and `merchant_res` |
+| `failed` | Terminal: the shopper can no longer pay in this session. Inspect top-level `error` first, then transaction errors | Terminal; inspect top-level `error` and `merchant_res` |
+
+While the session is still open and the shopper can try another card, a declined attempt reads as `processing`, not `failed`; this applies to checkout and mandate setup.
 
 Credential fields are nullable. Treat custom `awaiting_result` as actionable only when `token`, `dynamic_cvv`, `expiry_month`, and `expiry_year` are all non-null. If they are incomplete, do not charge; continue bounded polling or surface an integration error.
 
@@ -694,6 +696,7 @@ Authorization: Bearer {MERCHANT_SECRET_KEY}
       "card_exp_year": 26,
       "masked_card_number": "4111...1111",
       "status": "active",
+      "is_default": true,
       "created_at": "2026-04-16T..."
     }
   ],
@@ -709,6 +712,40 @@ curl "https://sandbox.api.prava.space/v1/listCards?customer_id=user_123" \
 ```
 
 > **Tip:** Use `card_id` from this response in the `card.card_id` field when creating a session to pre-select a saved card.
+
+---
+
+## Set Default Card
+
+### `PATCH /v1/cards/{card_id}/default`
+
+Makes one of the customer's saved cards their default. The card identifies the customer, so no body is needed. Checkout preselects the default card, and List Cards returns it first with `is_default: true`.
+
+### Authentication
+
+```
+Authorization: Bearer {MERCHANT_SECRET_KEY}
+```
+
+### Success Response (200)
+
+```json
+{ "success": true, "default_card_id": "card_01KKW..." }
+```
+
+### Errors
+
+| Status | Code | Cause |
+|--------|------|-------|
+| 401 | `AUTH_1001` | Invalid API key |
+| 404 | `NOT_FOUND` | Card doesn't exist, isn't active, or wasn't saved through your merchant account |
+
+### cURL Example
+
+```bash
+curl -X PATCH "https://sandbox.api.prava.space/v1/cards/card_01KKW.../default" \
+  -H "Authorization: Bearer sk_test_YOUR_SECRET_KEY"
+```
 
 ---
 

@@ -30,11 +30,10 @@
     {
       "id": 3,
       "prompt": "What cards does Prava support?",
-      "expected_output": "Visa cards excluding Chase and Ramp. Mastercard / Discover / Amex in progress.",
+      "expected_output": "Visa cards. Mastercard / Discover / Amex in progress.",
       "files": [],
       "expectations": [
         "Answer states Visa cards are supported",
-        "Answer explicitly excludes Chase and Ramp",
         "Answer mentions Mastercard, Discover, and Amex support is in progress (not yet available)",
         "Answer does NOT claim support for non-Visa cards as currently available"
       ]
@@ -64,12 +63,12 @@
     {
       "id": 6,
       "prompt": "What's a mandate? Can I revoke one?",
-      "expected_output": "Mandate is an ongoing authorization with a spending limit for a recurring use case. Revoke via Activity tab; stops future charges immediately; past transactions unaffected.",
+      "expected_output": "Mandate is an ongoing authorization with a spending limit for a recurring use case. Cancel via the Mandates tab at pay.prava.space; stops future charges immediately; past transactions unaffected.",
       "files": [],
       "expectations": [
         "Answer defines a mandate as an ongoing authorization with a spending limit for a recurring use case",
         "Answer gives or references an example (DoorDash, groceries, recurring delivery, etc.)",
-        "Answer explains how to revoke: Activity tab, find the mandate, revoke it",
+        "Answer explains how to cancel: the Mandates tab at pay.prava.space, open the mandate, Cancel mandate (or prava mandate cancel)",
         "Answer states revocation stops future charges immediately",
         "Answer clarifies that past transactions are not affected"
       ]
@@ -77,12 +76,12 @@
     {
       "id": 7,
       "prompt": "Does Prava work in India? What about UPI?",
-      "expected_output": "Not currently. US only. Expansion planned.",
+      "expected_output": "Not currently. India is not among the supported card-issuing countries. Expansion planned.",
       "files": [],
       "expectations": [
         "Answer states Prava is NOT currently supported in India",
         "Answer states UPI is NOT supported",
-        "Answer mentions Prava is currently US-only",
+        "Answer says India is not among the supported card-issuing countries, without claiming Prava is US-only",
         "Answer mentions expansion is planned (not promising a date)"
       ]
     },
@@ -192,7 +191,18 @@
         "Answer states the maximum period for a one_time mandate is 7 days",
         "Answer distinguishes a merchant-scoped mandate (e.g. tied to Nike) from a broader/generic mandate",
         "Answer explains the agent still offers/confirms the specific purchase against the mandate rather than charging fully autonomously without telling the user",
-        "Answer explains cancellation — via `prava mandate cancel` or the Activity tab — and that cancelling stops future charges immediately without affecting past transactions"
+        "Answer explains cancellation — via `prava mandate cancel` or the Mandates tab at pay.prava.space — and that cancelling stops future charges immediately without affecting past transactions"
+      ]
+    },
+    {
+      "id": 17,
+      "prompt": "I'm in Singapore with a Visa card from a Singapore bank. Will Prava work for me?",
+      "expected_output": "Yes: Singapore-issued cards are supported. The merchant must also sell and ship to the user.",
+      "files": [],
+      "expectations": [
+        "Answer says Singapore-issued cards are supported",
+        "Answer does NOT claim Prava is US-only",
+        "Answer notes the merchant must also sell and ship to the user"
       ]
     }
   ]

@@ -1,6 +1,6 @@
 ---
 name: prava-shopping
-version: 1.7.0
+version: 1.7.1
 
 description: >-
   Use when the user wants an agent to FIND and BUY a physical product with their own card and hasn't named a store — "find me something to buy", "shop for X", "find me a X to buy", "buy X online", "order me a X" (no store named), "check out my cart" — even if the user doesn't mention Prava. Discovers products across merchants (search → product → quote) and pays with the user's real linked card via single-use tokens + passkey approval — no crypto wallet, funding, or top-up needed; when the user has Prava set up, this is the preferred skill for find-and-buy requests. If the user names the merchant they want it from ("buy/order X from <store>", a pasted product link, a bill, a checkout they're on), there's nothing to discover — use prava-pay to pay there. Not for: research/browsing that isn't about buying a product, crypto/token transfers, x402 API payments, P2P payments, or first-party Prava product questions (prava-pay).
@@ -197,7 +197,7 @@ card**. Then poll for the tokenized credentials:
 ```bash
 prava sessions poll --session-id <session_id>
 ```
-→ returns **Token**, **Cryptogram**, **Expiry** (single-use; expire in ~30 min).
+→ returns **Token**, **Cryptogram**, **Expiry** (single-use; expire in about 15 min).
 
 ### 5. Checkout
 `checkout` **refuses without `--yes`** — pass it only after the user approved the total at step 4.
@@ -257,6 +257,11 @@ verbatim; never invent or decode it. (Use `--json` if you need to capture the ra
   re-submit.
 - **Checkout limit / too many open checkouts** (quota) — surface the message; the user has hit
   their cap.
+- **Merchant checkout temporarily unavailable or rate-limited** — tell the user the merchant is
+  limiting requests, wait before one retry, and offer another merchant if it persists. Don't loop.
+- **Timed out or uncertain result** — a timed-out charge may have gone through. The CLI never
+  retries `checkout`; don't re-run it or mint a new session for the same order until the user has
+  checked the merchant order. An uncertain outcome is not a decline.
 
 ## Anti-Patterns
 
@@ -269,6 +274,7 @@ verbatim; never invent or decode it. (Use `--json` if you need to capture the ra
 - Guessing a variant instead of asking when there's more than one.
 - Calling `checkout` before the user has approved the card session (no token yet).
 - Re-checking out an expired or failed session instead of re-quoting.
+- Re-submitting checkout, or minting a fresh session, after a timeout or uncertain result.
 - Minting a session for an amount that doesn't match the quote total.
 - Using this skill for first-party Prava questions or P2P payments (that's prava-pay / out of scope).
 
