@@ -29,6 +29,11 @@ interface SessionResultResponse {
   session_id: string;
   status: string;
   encrypted_payload?: EncryptedPayload;
+  error?: { code?: string; message?: string };
+}
+
+function describeError(error: { code?: string; message?: string } | undefined): string {
+  return [error?.code, error?.message].filter(Boolean).join(': ');
 }
 
 export async function sessionsCreateCommand(opts: {
@@ -152,19 +157,40 @@ export async function sessionsPollCommand(opts: {
     await sleep(interval);
     process.stdout.write('.');
 
+    let resultResponse: { status: number; data: SessionResultResponse };
     try {
-      const resultResponse = await client.request<SessionResultResponse>({
+      resultResponse = await client.request<SessionResultResponse>({
         method: 'GET',
         path: `/v1/sessions/agent/${opts.sessionId}/payment-result`,
         agentId: data.agentId,
         privateKey: data.privateKey,
       });
+    } catch {
+      // Network error — continue polling
+      interval = Math.min(interval * 1.5, 20_000);
+      continue;
+    }
 
-      if (resultResponse.data.status === 'completed' && resultResponse.data.encrypted_payload) {
-        const token = decryptTokenPayload(
-          resultResponse.data.encrypted_payload,
-          data.publicKey,
-        );
+    if (resultResponse.status === 404) {
+      console.error(`\n\nSession not found: ${opts.sessionId}. Check the session ID.`);
+      process.exit(1);
+    }
+    const transient = resultResponse.status === 408 || resultResponse.status === 429;
+    if (resultResponse.status >= 400 && resultResponse.status < 500 && !transient) {
+      const detail = describeError(resultResponse.data?.error) || `HTTP ${resultResponse.status}`;
+      console.error(`\n\nCould not poll session ${opts.sessionId}: ${detail}`);
+      process.exit(1);
+    }
+
+    if (resultResponse.status < 400) {
+      if (resultResponse.data?.status === 'completed' && resultResponse.data.encrypted_payload) {
+        let token: ReturnType<typeof decryptTokenPayload>;
+        try {
+          token = decryptTokenPayload(resultResponse.data.encrypted_payload, data.publicKey);
+        } catch {
+          console.error(`\n\nCould not read the payment credentials for session ${opts.sessionId}.`);
+          process.exit(1);
+        }
 
         console.log(`\n\nCard tokenized.\n`);
         console.log(`Token:        ${token.token}`);
@@ -173,12 +199,12 @@ export async function sessionsPollCommand(opts: {
         return;
       }
 
-      if (resultResponse.data.status === 'failed') {
+      if (resultResponse.data?.status === 'failed') {
+        const detail = describeError(resultResponse.data.error);
         console.error(`\n\nTokenization failed.`);
+        if (detail) console.error(`Reason: ${detail}`);
         process.exit(1);
       }
-    } catch {
-      // Network error — continue polling
     }
 
     // Exponential backoff: 3s → 4.5s → 6.75s → ... cap at 20s

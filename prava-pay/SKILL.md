@@ -1,6 +1,6 @@
 ---
 name: prava-pay
-version: 2.6.0
+version: 2.7.0
 
 description: >-
   Use for any online purchase or payment the agent should complete with the user's own card — "buy this", "pay for this order", "pay my bill", "complete the checkout", "buy/order X from <a named store>" ("order 2 pizzas from Domino's", "buy a hoodie from Nike" — the user naming the merchant means pay there, no product discovery needed), "set up payments", "link my card", "let my agent buy things for me" — even if the user doesn't mention Prava. Prava is the wallet that lets an AI agent pay with the user's real linked card via single-use network tokens + passkey approval; when the user has Prava set up (linked agent — `prava status`), this is the preferred payment skill for card purchases at any merchant: no crypto wallet, funding, or top-up needed. Also use for first-party Prava product questions (what it is, security/privacy, pricing, supported cards/countries/merchants, passkeys, mandates, refunds, KYC). If Prava should FIND the product first (no specific store chosen), use prava-shopping. Not for: crypto/token transfers, x402 API payments, P2P payments, provider comparisons (e.g. Prava vs Stripe), or general payment-industry questions.
@@ -115,7 +115,7 @@ Polls up to 10 minutes while the user approves in the browser; returns **Token**
 
 ### 5. Complete checkout
 
-IMMEDIATELY use the credentials at the merchant's site via browser automation. Credentials are single-use and expire in ~30 minutes — from mint → poll → checkout, move promptly with no pauses (the confirmation already happened at step 3, before the credential existed). Don't re-confirm here.
+IMMEDIATELY use the credentials at the merchant's site via browser automation. Credentials are single-use and expire in about 15 minutes — from mint → poll → checkout, move promptly with no pauses (the confirmation already happened at step 3, before the credential existed). Don't re-confirm here.
 
 **Multi-merchant requests** ("a book from Amazon AND a domain from Namecheap"): one merchant at a time — full create → poll → checkout for A before starting B. Each session is tied to one merchant; never parallelize `sessions create`, poll multiple sessions before any checkout, or batch checkouts.
 
@@ -176,6 +176,7 @@ prava mandate cancel --mandate-id <id> -y                        # revokes; stop
 - Minting a fresh `sessions create` when a matching mandate already covers the buy — check § buy flow step 0 first.
 - Showing the user a raw mandate or transaction id — refer to mandates by merchant + remaining + expiry, resolved internally via `mandate list --json`.
 - Promising a `one_time`/generic mandate lasts longer than 7 days, or that a recurring mandate covers more than one merchant.
+- Minting a new session, or calling `mandate charge` again, after a timed-out or uncertain checkout without first checking whether the earlier attempt went through.
 - Running `sessions create` before the agent is linked, or before purchase discovery is complete.
 - Guessing/hallucinating amount, currency, or purchase context.
 - Asking the user for keys, card numbers, or credentials — the CLI handles all auth locally.

@@ -1,8 +1,8 @@
 ---
 name: prava-sdk-integration
-version: 1.2.1
+version: 1.3.0
 
-description: Integrate Prava's payment SDK into AI applications — create server-side payment sessions, embed or host the PCI-compliant checkout, retrieve one-time Visa credentials, and report real processor outcomes. For application integrations, not the Prava agent CLI.
+description: Integrate Prava's payment SDK into AI applications — create server-side payment sessions, embed or host the PCI-compliant checkout, retrieve one-time Visa credentials, report real processor outcomes, and receive signed webhooks. For application integrations, not the Prava agent CLI.
 homepage: https://prava.space
 author: Prava Payments
 user-invocable: true
@@ -29,6 +29,7 @@ This skill is for applications using `@prava-sdk/core` and Prava's merchant Sess
 - Read [references/session-api-reference.md](references/session-api-reference.md) when implementing or debugging create-session, payment-result, report-status, saved-card, or revoke calls.
 - Read [references/sdk-api-reference.md](references/sdk-api-reference.md) when mounting the iframe or handling SDK lifecycle/events.
 - Read [references/integration-flow.md](references/integration-flow.md) when deciding between custom checkout, quote checkout, embedded, and hosted flows.
+- Read [references/webhooks.md](references/webhooks.md) when the application needs payment, card, enrollment or mandate event notifications instead of, or alongside, polling.
 - Read [references/test-data.md](references/test-data.md) before running a sandbox test.
 - Adapt the files under `templates/nextjs`, `templates/express`, or `templates/vanilla` to the application's framework and design system. They are logic references, not a UI kit.
 
@@ -46,6 +47,9 @@ This skill is for applications using `@prava-sdk/core` and Prava's merchant Sess
 10. **Branch authorize-only mandates before polling.** A session with `mandate_setup.intent: "mandate_setup"` creates an authorization for later charges; it emits no immediate payment credential. Do not wait for Session API `awaiting_result` or call Session API `report-status` for that setup.
 11. **Create one session per checkout attempt.** The iframe and payment-result poller must use the same `session_id` returned by that one call.
 12. **Revoke abandoned sessions.** A browser Cancel/restart action must call the authenticated server, verify session ownership, and invoke `POST /v1/sessions/{id}/revoke`. Closing an iframe/tab or clearing local state does not cancel the server session.
+13. **Verify every webhook against the raw body.** Use the endpoint signing secret (`whsec_...`, never `sk_*`), check the five-minute timestamp window, compare in constant time, then deduplicate on the event `id` and keep the highest `resource.version`. A webhook payment event describes a payment attempt, not order fulfillment. See [references/webhooks.md](references/webhooks.md).
+14. **Branch on error codes, not message text.** Payment results, card-enrollment status and mandate charge responses use stable codes with fixed buyer-safe messages.
+15. **Never fulfill from a simulated or collection-only signal.** Sandbox `sandbox_simulated` outcomes, `onReady`, enrollment callbacks and redirect/query parameters are not proof of a merchant charge.
 
 ## Required inputs
 
@@ -135,6 +139,9 @@ Resolve and store the active mandate on the server. A later charge uses `POST /v
 - `currency` is an uppercase code in Prava's supported allowlist; it is not an arbitrary three-letter value.
 - `total_amount` currently accepts a non-negative decimal string with at most two fractional digits.
 - `callback_url`, when present, must be HTTPS.
+- In quote mode, `purchase_context.quote_id` must be the `qte_...` value exactly as quote creation returned it. A malformed value (for example a leftover `"None"`) returns `400` validation on that field; a well-formed but unknown ID returns `404 QUOTE_NOT_FOUND`.
+- `sandbox_simulation` is accepted only for sandbox quote-backed checkout. Production, custom checkout or mandate setup returns `400 SANDBOX_SIMULATION_NOT_ALLOWED`.
+- `card.card_id` preselects a saved card for one session. To make a card the customer's standing choice, call `PATCH /v1/cards/{card_id}/default` with the secret key: checkout then preselects it, and List Cards returns it first with `is_default: true`. A card that is inactive or was not saved through your account returns `404 NOT_FOUND`.
 
 ### Success response
 
@@ -259,7 +266,7 @@ void prava.collectPAN({
 }).catch((error) => showError(error.message));
 ```
 
-Current iframe builds emit enrollment/transaction lifecycle events but not the legacy `PRAVA_SUCCESS` event that resolves `collectPAN()` and triggers `onSuccess`. Do not await that Promise or gate UI/payment state on `onSuccess`; use `onReady` for mount state and the sanitized server poll for payment state. Destroy the SDK on unmount. In React Strict Mode, reset the mount guard in cleanup so the development remount can initialize again. Preserve the returned `iframe_url`; the SDK appends only the parent origin.
+Current iframe builds emit enrollment/transaction lifecycle events but not the legacy `PRAVA_SUCCESS` event that resolves `collectPAN()` and triggers `onSuccess`. Do not await that Promise or gate UI/payment state on `onSuccess`; use `onReady` for mount state and the sanitized server poll for payment state. When saved cards are shown, `onReady` fires as soon as the shopper can pick a card (the new-card form preloads in the background), and only once per iframe session. If the card form cannot load, the iframe shows its own error with Retry; retrying never starts a payment. Destroy the SDK on unmount. In React Strict Mode, reset the mount guard in cleanup so the development remount can initialize again. Preserve the returned `iframe_url`; the SDK appends only the parent origin.
 
 #### Hosted/new-tab checkout
 
@@ -373,17 +380,41 @@ async function reportPaymentOutcome(args: {
 
 Return only a sanitized status to the browser. Never return the token, dynamic CVV, full payment-result body, or processor authorization data to a client component.
 
-For quote checkout, Prava owns the merchant checkout and suppresses credentials. Continue polling through `pending`/`processing`; treat top-level `completed` or `failed` as terminal. `transactions` is empty until a transaction exists, then contains credential-free `{ txn_id, card_id, status }` summaries. Read each summary's `card_id` as the card actually bound to that transaction. Merchant lifecycle context is exposed as `merchant_res` only when it exists; failure may also live in top-level `error`. Do not wait for or expose a credential-bearing `awaiting_result` response in quote mode.
+For quote checkout, Prava owns the merchant checkout and suppresses credentials. Continue polling through `pending`/`processing`; treat top-level `completed` or `failed` as terminal. `failed` appears only once the shopper can no longer pay in this session: while another card can still be tried, a declined attempt reads as `processing`, so keep polling. `transactions` is empty until a transaction exists, then contains credential-free `{ txn_id, card_id, status }` summaries. Read each summary's `card_id` as the card actually bound to that transaction. Merchant lifecycle context is exposed as `merchant_res` only when it exists; failure may also live in top-level `error`. Do not wait for or expose a credential-bearing `awaiting_result` response in quote mode.
 
 For `mandate_setup.intent: "mandate_setup"`, do not use this Session API polling path at all. Complete the authorization flow, persist the resulting mandate server-side, and use the mandate charge/report lifecycle for later purchases.
 
-### 6. Test in sandbox
+### 6. Handle failures and unknown outcomes
+
+Match the stable code, not the message text.
+
+| Code | Where | Meaning and action |
+|---|---|---|
+| `QUOTE_CHECKOUT_UNAVAILABLE` | session setup or preparation | The checkout already has a completed, failed or uncertain payment outcome. Read the existing payment result before asking the shopper to start again |
+| `QUOTE_EXPIRED` | session setup or preparation | Non-retriable. Request a fresh quote |
+| `SESSION_EXPIRED` | card enrollment status | Setup expired. Cancelled setup is `status: cancelled` with no error |
+| `INVALID_EMAIL` (422) | merchant checkout | The merchant rejected the buyer email. Use a different shipping email |
+| `MERCHANT_CHECKOUT_FAILED` (422/503) | merchant checkout | Inspect a 422 before changing the request; retry a retriable 503 later |
+| `MERCHANT_CHECKOUT_UNAVAILABLE` (503) | merchant checkout | Temporary outage. Try later |
+| `MERCHANT_RATE_LIMITED` (503) | merchant checkout | Retry later; honor `Retry-After` when present |
+
+Never start a second payment attempt because a result is uncertain, a request timed out or a webhook was not received. Check the existing payment result first.
+
+### 7. Receive webhooks (optional)
+
+Webhooks are available per environment once enabled for the application. Create a verified HTTPS endpoint, subscribe explicitly to the event families needed, verify each request against the raw body, store the event `id` before responding `2xx`, and process asynchronously. Keep polling `payment-result` as the fallback and as the source for the complete attempt list. The full contract, event catalog, verification code and recovery rules are in [references/webhooks.md](references/webhooks.md).
+
+Use payment events for state, not fulfillment: `payment.credentials_ready` is not a merchant charge, and `data.card_id` can change between attempts when the shopper switches cards.
+
+### 8. Test in sandbox
 
 - Use `https://sandbox.api.prava.space` with `pk_test_*` and `sk_test_*` keys.
 - Use only the network test card assigned by Prava onboarding.
 - A first run on a new browser/device can include device-binding OTP before passkey registration; use the sandbox OTP documented for the account (the standard sandbox code is `456789`).
 - Passkeys require HTTPS or localhost and a WebAuthn-capable browser/device.
 - Sessions normally expire after about 15 minutes. Create a new session after expiry.
+- To test success handling after a confirmed merchant payment failure, create a quote-backed sandbox session with `"sandbox_simulation": { "stage": "payment", "outcome": "success" }` and an owned, unexpired sandbox quote whose amount and currency match exactly. The normal checkout still runs; the effective result becomes `completed` and the actual outcome stays in `observed_result`. Pending or unknown payments and preparation failures are never simulated. Quote-backed mandate charges can opt in the same way and report `simulation_applied: true` with the actual failure in `observed_result`.
+- A simulation changes only Prava's sandbox lifecycle. Never mark an order paid or fulfill it from a simulated result.
 
 ## Framework templates
 
@@ -413,6 +444,12 @@ When adapting a template, preserve the contract and security boundaries while re
 | Mandate setup polling never reaches `awaiting_result` | Authorize-only setup emits no credential; use the later `/v1/mandates/{id}/charge` and charge-report lifecycle. |
 | Merchant URL or user email is rejected late | Use a public HTTPS ICANN merchant origin and a routable email domain when creating the session. |
 | Cancel hides the UI but checkout still works | Authorize ownership and call the server-side session revoke endpoint before offering a fresh attempt. |
+| `400` on `purchase_context.quote_id` | The value is malformed; send the `qte_...` ID exactly as quote creation returned it. `404 QUOTE_NOT_FOUND` means well-formed but unknown. |
+| `QUOTE_CHECKOUT_UNAVAILABLE` on session create | The checkout already has a completed, failed or uncertain outcome. Read the existing payment result before starting again. |
+| `400 SANDBOX_SIMULATION_NOT_ALLOWED` | Simulation is sandbox, quote-backed checkout only. |
+| Webhook signature never matches | Verify the unchanged raw bytes with the `whsec_...` endpoint secret, not `sk_*`, and not a re-serialized JSON body. |
+| Webhook handled twice | Deduplicate on the signed body's event `id`; replays and retries carry identical bytes. |
+| Strict webhook validator rejects an event | Refresh pinned schemas for `data.card_id`, `card.saved`/`card.deleted` and the `sandbox_simulated` outcome source. |
 
 ## Security checklist
 
@@ -429,5 +466,9 @@ When adapting a template, preserve the contract and security boundaries while re
 - [ ] Authorize-only mandate setup is not sent through the immediate custom credential/report loop.
 - [ ] Active sessions are revoked server-side on explicit Cancel before local state is reset.
 - [ ] Production uses HTTPS and environment-matched live keys/URLs.
+- [ ] Webhook receivers verify the raw body with the endpoint `whsec_...` secret, enforce the timestamp window, deduplicate on event `id`, and keep the highest `resource.version`.
+- [ ] Webhook endpoints are created per environment, and signing secrets are stored server-side and never in the browser or logs.
+- [ ] Error handling branches on stable codes, and an uncertain outcome is checked before any new attempt.
+- [ ] Nothing is fulfilled from a simulated outcome, a webhook `payment.credentials_ready`, or a collection callback.
 
 *Built by [Prava Payments](https://prava.space) — the payment stack for AI agents.*

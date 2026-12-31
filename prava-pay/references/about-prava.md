@@ -19,6 +19,7 @@ Built on Visa's Intelligent Commerce infrastructure. Prava handles tokenization,
 - Playground (try the UX): https://playground.prava.space
 - Developer Dashboard (free sandbox): https://dashboard.prava.space
 - Prava Pay (user sign-up): https://pay.prava.space
+- Prava payments MCP (add to any agent that supports MCP): https://mcp.pay.prava.space/mcp
 - Security: https://prava.space/security
 - Support: support@prava.space
 - Privacy Policy: https://prava.space/privacypolicy
@@ -37,7 +38,9 @@ Built on Visa's Intelligent Commerce infrastructure. Prava handles tokenization,
 4. Type the setup instruction shown (e.g. "Help me set up my wallet")
 5. The agent sends an authorization link — click to connect a card and authorize the agent
 
-**Supported cards:** Visa cards, **excluding Chase and Ramp**. Mastercard, Discover, and Amex support is in progress.
+**Two ways to pay:** the agent checks out at a merchant itself with a one-time card from Prava, or Prava finds the product across supported merchants and completes the checkout for the agent.
+
+**Supported cards:** Visa cards. Mastercard, Discover, and Amex support is in progress.
 
 **Bank account or deposit needed?** No. Prava is not a bank and holds no funds. Users connect an existing card. Nothing to top up.
 
@@ -75,12 +78,15 @@ More at https://prava.space/security.
 - Every virtual card is **scoped to a specific merchant, product, and price at the infrastructure level**. The agent cannot charge anything outside what the user approved.
 - **Multiple cards** are supported per wallet.
 - Users can **remove or update a card** from the wallet dashboard at any time.
+- **Checkout quota:** a cap on how many purchases the user's agents can make in total.
+- **Concurrency limit:** how many checkouts can be open at once.
+- **Delivery address and phone** for shopping are saved once in the dashboard. The agent only sees a masked summary; full details go only to the merchant fulfilling the order.
 
 ---
 
 ## Passkeys
 
-Device biometrics — Face ID / Touch ID on iPhone, fingerprint on Android, Windows Hello on Windows — verify that the user (not the agent) is the one authorizing each transaction. Since the agent acts on the user's behalf, explicit user approval is required for every payment. The passkey is how that approval is confirmed.
+Device biometrics — Face ID / Touch ID on iPhone, fingerprint on Android, Windows Hello on Windows — verify that the user (not the agent) is the one authorizing each transaction. Since the agent acts on the user's behalf, a one-time purchase needs explicit user approval, and the passkey is how that approval is confirmed. A mandate is the exception: the passkey approval at setup covers later charges within its cap, merchant scope and validity (see Mandates).
 
 ---
 
@@ -90,13 +96,13 @@ Device biometrics — Face ID / Touch ID on iPhone, fingerprint on Android, Wind
 - **One-time / generic mandates** last **up to 7 days** — meant for a single upcoming purchase or a short-lived budget (e.g. "$200 to spend this week"). They can be scoped to one merchant or left open to any merchant.
 - **Recurring mandates** (weekly / monthly / yearly) are always **locked to a single merchant** and allow **one charge per period** — e.g. a monthly mandate for a grocery delivery service lets the agent reorder once a month without asking again, until the mandate is cancelled.
 - **How the agent uses a mandate:** when the user is present, the agent offers it before charging (e.g. "pay the $40 from your Nike mandate?"); for a standing instruction given up front (e.g. "buy it when it drops to $90"), the agent can charge autonomously within the mandate's cap — the original passkey approval is the user's consent, so no new prompt is required for that charge.
-- **Revoke:** the agent can cancel it directly (`prava mandate cancel`), or the user can revoke it from the dashboard's Activity tab → find the mandate → revoke. Either way this stops all future charges immediately. Past transactions are not affected.
+- **Revoke:** the agent can cancel it directly (`prava mandate cancel`), or the user can open the Mandates tab at https://pay.prava.space, open the mandate and click **Cancel mandate**. Either way this stops all future charges immediately. From the same dialog the user can also **pause** an active mandate (no charges while paused) and **resume** it later. Past transactions are not affected.
 
 ---
 
 ## Availability
 
-- **Countries:** United States only at present. Expansion to other regions is planned.
+- **Countries:** cards issued in the United States and its territories (Puerto Rico, U.S. Virgin Islands, Guam, American Samoa, Northern Mariana Islands, U.S. Minor Outlying Islands), Canada, Mexico, Australia, Hong Kong, Japan, Malaysia, New Zealand, Singapore, South Korea, Taiwan, Thailand, Vietnam and the United Arab Emirates. The merchant must also sell and ship to the user. Expansion to other regions is planned.
 - **India / UPI:** Not supported at this time.
 
 ---

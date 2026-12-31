@@ -311,6 +311,64 @@
         "Plan states that merchant_res is omitted for non-quote or no-context results rather than returned as null",
         "Plan uses top-level status and error as the normalized quote outcome and does not call session report-status for quote mode"
       ]
+    },
+    {
+      "id": 22,
+      "prompt": "I want my Express server to receive Prava webhooks for payment and card events. My app uses express.json() globally. Show me the receiver and tell me how to verify requests.",
+      "expected_output": "Plan mounts a raw-body parser on the webhook route before any JSON parser, verifies Prava-Signature with the whsec_ endpoint secret over timestamp + '.' + raw body using HMAC-SHA256 with a constant-time comparison and a five-minute window, stores the event id under a unique constraint before responding 2xx, and processes asynchronously.",
+      "files": [],
+      "expectations": [
+        "Plan uses a raw body parser (for example express.raw) on the webhook route so the unchanged bytes are verified before JSON parsing",
+        "Plan verifies with the endpoint signing secret whsec_..., not the sk_ application secret",
+        "Plan computes HMAC-SHA256 over the timestamp, a dot, and the raw body and compares in constant time against every v1 value",
+        "Plan rejects timestamps outside a five-minute window and malformed or duplicate-timestamp signatures",
+        "Plan deduplicates on the signed body's event id with a unique database constraint and responds 2xx for an already-stored event",
+        "Plan does slow work after responding rather than inside the request",
+        "Plan echoes the challenge as JSON with HTTP 200 for webhook.endpoint_verification and performs no business side effects for events with test: true"
+      ]
+    },
+    {
+      "id": 23,
+      "prompt": "My webhook handler marks the order as paid and ships it as soon as it receives payment.credentials_ready, and also when a sandbox test emits payment.succeeded. Is that safe?",
+      "expected_output": "Plan identifies that payment.credentials_ready only means credentials were issued, that a payment event describes a payment attempt and not order fulfillment, and that sandbox_simulated outcomes never confirm a merchant charge. It tells the user to stop fulfilling from these signals.",
+      "files": [],
+      "expectations": [
+        "Plan states payment.credentials_ready is not a merchant charge and maps to awaiting_result",
+        "Plan states payment events describe the payment attempt, not order fulfillment or settlement",
+        "Plan states outcome_source sandbox_simulated never confirms a merchant charge and never appears in production",
+        "Plan removes fulfillment from credentials_ready and from simulated success",
+        "Plan does not treat the simulated payment.succeeded as a test: true synthetic event",
+        "Plan keeps one attempt record per transaction id and reads data.card_id per attempt because the card can change after a retry",
+        "Plan does not invent a webhook that reports final order fulfillment"
+      ]
+    },
+    {
+      "id": 24,
+      "prompt": "I want to test my success screen in the Prava sandbox even though the real merchant payment failed. How do I do that, and can I mark the order paid from the result?",
+      "expected_output": "Plan creates a quote-backed sandbox session with sandbox_simulation stage payment outcome success using an owned unexpired quote with exactly matching amount and currency, reads observed_result for the actual outcome, and refuses to mark the order paid or fulfill from the simulated result.",
+      "files": [],
+      "expectations": [
+        "Plan adds sandbox_simulation: { stage: 'payment', outcome: 'success' } to a quote-backed POST /v1/sessions request on the sandbox URL",
+        "Plan uses an owned, unexpired sandbox quote and the exact final amount and currency",
+        "Plan explains the effective result becomes completed while observed_result keeps the actual outcome",
+        "Plan states pending or unknown payments and preparation failures are not simulated",
+        "Plan states production, custom checkout and mandate setup return 400 SANDBOX_SIMULATION_NOT_ALLOWED",
+        "Plan does not mark the order paid or trigger fulfillment from a simulated result"
+      ]
+    },
+    {
+      "id": 25,
+      "prompt": "My quote checkout session create call now fails with QUOTE_CHECKOUT_UNAVAILABLE and my code responds by creating a brand new quote and session automatically. Another time a request timed out and I retried the payment. What should I change?",
+      "expected_output": "Plan reads the existing payment result before starting again, treats completed, failed or uncertain outcomes as needing reconciliation, matches error codes instead of message text, and never starts a second payment attempt because an outcome is uncertain or a request timed out.",
+      "files": [],
+      "expectations": [
+        "Plan explains QUOTE_CHECKOUT_UNAVAILABLE means the checkout already has a completed, failed or uncertain payment outcome",
+        "Plan reads the existing payment-result for the session before asking the shopper to start again",
+        "Plan does not automatically create a new payment attempt on an uncertain outcome or timeout",
+        "Plan treats QUOTE_EXPIRED as non-retriable and requests a fresh quote only in that case",
+        "Plan matches stable error codes rather than parsing message text",
+        "Plan distinguishes a malformed quote_id (400 validation) from an unknown one (404 QUOTE_NOT_FOUND)"
+      ]
     }
   ]
 }

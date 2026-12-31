@@ -109,7 +109,7 @@ The payment URL contains a JWT session token. It will be a long URL — this is 
 
 - The CLI polls for up to **10 minutes** waiting for the user to complete card entry.
 - If the user doesn't complete in time, the CLI exits with code 1 and prints "Session expired."
-- The returned credentials (token + cryptogram) have a **30-minute TTL** after issuance.
+- The returned credentials (token + cryptogram) expire about **15 minutes** after issuance.
 
 ## After tokenization
 
@@ -134,7 +134,10 @@ before `sessions create` — but it's good practice.
 | Invalid product JSON | "Invalid product JSON: ..." with expected format | 1 |
 | No products provided | "At least one --product is required." | 1 |
 | Session creation fails | "Failed to create session: ..." | 1 |
-| Tokenization fails | "Tokenization failed." | 1 |
+| Tokenization fails | "Tokenization failed." then "Reason: CODE: message" when the server gives one (for example `BIN_COUNTRY_NOT_ALLOWED`) | 1 |
+| Unknown session ID | "Session not found: SESSION_ID. Check the session ID." (stops at once) | 1 |
+| Other 4xx (for example not authorized) | "Could not poll session SESSION_ID: CODE: message" (stops at once) | 1 |
+| Credentials unreadable | "Could not read the payment credentials for session SESSION_ID." | 1 |
 | Timeout (10 min) | "Session expired. Run `prava sessions create` again." | 1 |
 | CLI version too old | "Critical update required..." | 1 |
 

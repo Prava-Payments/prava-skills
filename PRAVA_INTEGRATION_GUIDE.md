@@ -52,24 +52,26 @@ const response = await fetch(`${process.env.BACKEND_URL}/v1/sessions`, {
     total_amount: '49.99',
     currency: 'USD',
     description: 'AI-assisted purchase',
-    purchase_context: [{
-      merchant_details: {
-        // The DESTINATION merchant — the business the user is buying from,
-        // NOT your AI app. The name renders as the checkout page header and
-        // is forwarded to the card network as the merchant of record.
-        name: 'PackRight Supplies',
-        url: 'https://packright-supplies.com',
-        country_code_iso2: 'US',
-        category_code: '5943',          // Optional: MCC code
-        category: 'Office Supplies',    // Optional: human-readable
-      },
-      product_details: [{
-        description: 'Packing tape — 3 pack',
-        unit_price: '49.99',
-        quantity: 1,
+    purchase_context: {
+      custom: [{
+        merchant_details: {
+          // The DESTINATION merchant — the business the user is buying from,
+          // NOT your AI app. The name renders as the checkout page header and
+          // is forwarded to the card network as the merchant of record.
+          name: 'PackRight Supplies',
+          url: 'https://packright-supplies.com',
+          country_code_iso2: 'US',
+          category_code: '5943',          // Optional: MCC code
+          category: 'Office Supplies',    // Optional: human-readable
+        },
+        product_details: [{
+          description: 'Packing tape — 3 pack',
+          unit_price: '49.99',
+          quantity: 1,
+        }],
+        effective_until_minutes: 15,  // Optional: defaults to 15
       }],
-      effective_until_minutes: 15,  // Optional: defaults to 15
-    }],
+    },
   }),
 });
 
@@ -106,19 +108,17 @@ const prava = new PravaSDK({
   publishableKey: 'pk_test_your_pub_key',
 });
 
-await prava.collectPAN({
+prava.collectPAN({
   sessionToken: session.session_token,
   iframeUrl: session.iframe_url,
   container: '#card-form',   // CSS selector or DOM element
   onReady:   ()       => console.log('Iframe loaded'),
   onChange:  (state)   => console.log('Validation:', state.isComplete),
-  onSuccess: (result)  => {
-    // Card enrolled! 🎉
-    console.log(result.enrollmentId, result.brand, result.last4);
-  },
   onError:   (error)   => console.error(error.code, error.message),
-});
+}).catch((error) => console.error(error.message));
 ```
+
+> Do not `await` `collectPAN()` or rely on `onSuccess`: current iframe builds do not send the event that triggers them. Use `onReady` for mount state, and your server's payment-result poll (section 7) to learn whether the payment went through.
 
 ```html
 <!-- In your HTML / JSX -->
@@ -129,10 +129,10 @@ await prava.collectPAN({
 
 ### Option B — Redirect / New Tab (simpler)
 
-Just open the iframe URL in a new tab. The URL already contains the session token.
+Open `iframe_url` in a new tab exactly as returned. It carries the session ID, not the session token: do not add or replace any query parameter.
 
 ```typescript
-window.open(session.iframe_url, '_blank');
+window.open(session.iframe_url, '_blank', 'noopener,noreferrer');
 ```
 
 The user completes the card flow in the new tab.
@@ -217,15 +217,15 @@ After the user completes payment in the iframe, Prava generates a **one-time pay
 
 ### How to retrieve it: Poll the payment result
 
-After the user completes the flow on the frontend, poll from your **server** using the `session_id` and your **secret key**:
+After the user completes the flow on the frontend, poll from your **server** using the `session_id` and your **secret key**. The credential is ready when the status is `awaiting_result`; the status only becomes `completed` after you charge it and report the outcome (section 8), so do not wait for `completed`. Keep polling until the session's `expires_at`, since a first run can take 2–3 minutes.
 
 ```typescript
-// Server-side: Poll for payment completion
-async function pollForCredential(sessionId: string): Promise<any> {
-  const maxAttempts = 30;
+// Server-side: poll until the credential is ready
+async function pollForCredential(sessionId: string, expiresAt: string): Promise<any> {
   const interval = 3000; // 3 seconds
+  const deadline = new Date(expiresAt).getTime();
 
-  for (let i = 0; i < maxAttempts; i++) {
+  while (Date.now() < deadline) {
     const res = await fetch(
       `${process.env.BACKEND_URL}/v1/sessions/${sessionId}/payment-result`,
       {
@@ -236,22 +236,37 @@ async function pollForCredential(sessionId: string): Promise<any> {
     );
     const data = await res.json();
 
+    if (!res.ok) {
+      throw new Error(data.error?.message || `Payment poll failed (${res.status})`);
+    }
+
+    if (data.status === 'awaiting_result') {
+      // Credential is ready: charge it, then report the outcome
+      const item = data.transactions
+        ?.flatMap((t: any) => t.line_items ?? [])
+        .find((li: any) => li.token && li.dynamic_cvv && li.expiry_month && li.expiry_year);
+      if (item) {
+        return {
+          txn_ref_id: item.txn_ref_id,    // needed for report-status
+          token: item.token,              // Network token (16 digits)
+          dynamic_cvv: item.dynamic_cvv,  // One-time CVV
+          expiry_month: item.expiry_month,
+          expiry_year: item.expiry_year,
+        };
+      }
+    }
+
     if (data.status === 'completed') {
-      // Credential is ready!
-      const txn = data.transactions[0].line_items[0];
-      return {
-        token: txn.token,              // Network token (16 digits)
-        dynamic_cvv: txn.dynamic_cvv,  // One-time CVV
-        expiry_month: txn.expiry_month,
-        expiry_year: txn.expiry_year,
-      };
+      return null; // already settled: do not charge again
     }
 
     if (data.status === 'failed') {
-      throw new Error(data.transactions[0]?.error?.message || 'Payment failed');
+      throw new Error(
+        data.error?.message || data.transactions?.[0]?.error?.message || 'Payment failed'
+      );
     }
 
-    // status === 'pending' → keep polling
+    // 'pending' or 'processing' (a declined card the shopper can still retry) → keep polling
     await new Promise(r => setTimeout(r, interval));
   }
   throw new Error('Polling timed out');
@@ -264,20 +279,20 @@ Credentials live on the **line items**, not on the transaction itself:
 
 ```json
 {
-  "session_id": "sess_01KKW...",
+  "session_id": "ses_01KKW...",
   "order_id": "ord_01KKW...",
-  "status": "completed",
+  "status": "awaiting_result",
   "transactions": [
     {
       "txn_id": "txn_01KKW...",
-      "status": "completed",
+      "status": "awaiting_result",
       "line_items": [
         {
           "txn_ref_id": "tli_01KKW...",
           "merchant_name": "PackRight Supplies",
           "merchant_url": "https://packright-supplies.com",
           "total_amount": "49.99",
-          "status": "completed",
+          "status": "credentials_generated",
           "token": "4323126882557932",
           "dynamic_cvv": "957",
           "expiry_month": "12",
